@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"huashan/internal/auth"
+	"guanlan/internal/auth"
 )
 
 func (s *Server) resetSystem(c *gin.Context) {
@@ -21,7 +21,7 @@ func (s *Server) resetSystem(c *gin.Context) {
 		return
 	}
 	selected := map[string]bool{}
-	allowed := map[string]bool{"content": true, "taxonomy": true, "results": true, "users": true, "runtime": true, "branding": true, "logs": true, "backups": true}
+	allowed := map[string]bool{"question": true, "competition": true, "staged_packages": true, "results": true, "users": true, "runtime": true, "branding": true, "logs": true, "backups": true}
 	for _, group := range input.Groups {
 		if !allowed[group] {
 			fail(c, 400, "INVALID_RESET_GROUP", "无效的重置数据分组")
@@ -34,8 +34,8 @@ func (s *Server) resetSystem(c *gin.Context) {
 		return
 	}
 	// Dependencies must be explicitly selected and shown before confirmation.
-	if (selected["content"] || selected["users"]) && (!selected["results"] || !selected["runtime"]) {
-		fail(c, 400, "RESET_DEPENDENCY_REQUIRED", "删除题目比赛或用户时，须同时选择提交成绩和运行环境")
+	if selected["users"] && (!selected["results"] || !selected["runtime"]) {
+		fail(c, 400, "RESET_DEPENDENCY_REQUIRED", "删除其他用户时，须同时选择提交成绩和运行环境")
 		return
 	}
 
@@ -50,12 +50,25 @@ func (s *Server) resetSystem(c *gin.Context) {
 		fail(c, 409, "RESET_BUSY", "环境包正在校验，请等待完成后再重置")
 		return
 	}
+	kind := ""
+	switch {
+	case selected["question"] && selected["competition"]:
+		kind = "both"
+	case selected["question"]:
+		kind = "question"
+	case selected["competition"]:
+		kind = "competition"
+	}
+	cleanFiles := kind != "" || selected["staged_packages"]
+	if cleanFiles {
+		if err := s.finishInstanceFileCleanup(); err != nil {
+			fail(c, 500, "INSTANCE_CLEANUP_BLOCKED", "请检查存储权限后重试文件清理")
+			return
+		}
+	}
 	actor := c.MustGet("user").(auth.User).ID
 	clear := func() error {
 		var dirs []string
-		if selected["content"] {
-			dirs = append(dirs, "uploads/packages", "uploads/attachments", "images/archives", "challenges/templates", "temp")
-		}
 		if selected["runtime"] {
 			dirs = append(dirs, "instances/runtime")
 		}
@@ -82,20 +95,23 @@ func (s *Server) resetSystem(c *gin.Context) {
 			return err
 		}
 		defer tx.Rollback()
+		if kind != "" {
+			if _, err = deleteInstanceRecords(ctx, tx, kind); err != nil {
+				return err
+			}
+		}
 		var queries []string
+		if selected["staged_packages"] {
+			const unbound = `SELECT package_path FROM staged_packages EXCEPT SELECT package_path FROM challenges`
+			queries = append(queries, `INSERT OR IGNORE INTO instance_file_cleanup(kind,name) SELECT 'package',package_path FROM (`+unbound+`)`,
+				`DELETE FROM package_uploads WHERE state='done' AND id || '.tar' IN (`+unbound+`)`,
+				`DELETE FROM staged_packages WHERE package_path IN (`+unbound+`)`)
+		}
 		if selected["results"] {
 			queries = append(queries, "DELETE FROM solves", "DELETE FROM submissions")
 		}
 		if selected["runtime"] {
 			queries = append(queries, "DELETE FROM runtime_bindings", "DELETE FROM runtime_instances", "DELETE FROM runtime_verifications")
-		}
-		if selected["content"] {
-			queries = append(queries, "DELETE FROM challenge_sets", "DELETE FROM staged_packages", "DELETE FROM package_uploads", "DELETE FROM attachment_uploads")
-		}
-		if selected["taxonomy"] {
-			queries = append(queries, "DELETE FROM knowledge_point_types", "UPDATE knowledge_points SET parent_name=NULL", "DELETE FROM knowledge_points", "UPDATE question_types SET parent_name=NULL", "DELETE FROM question_types", "DELETE FROM difficulties")
-			// Remove references from retained questions and invalidate open editors.
-			queries = append(queries, "UPDATE challenges SET category='',difficulty='',tags_json='[]'", "UPDATE challenge_sets SET version=version+1")
 		}
 		if selected["logs"] {
 			queries = append(queries, "DELETE FROM audit_logs")
@@ -139,6 +155,8 @@ func (s *Server) resetSystem(c *gin.Context) {
 	var err error
 	if selected["runtime"] && s.runtime != nil {
 		err = s.runtime.Reset(ctx, clear)
+	} else if kind != "" {
+		err = s.resetInstanceRuntime(ctx, kind, clear)
 	} else {
 		err = clear()
 	}
@@ -148,6 +166,12 @@ func (s *Server) resetSystem(c *gin.Context) {
 	}
 	if selected["users"] {
 		s.cookie(c, "", -1)
+	}
+	if cleanFiles {
+		if err := s.finishInstanceFileCleanup(); err != nil {
+			fail(c, 500, "INSTANCE_FILE_CLEANUP_PENDING", "所选记录已删除，部分文件仍待清理。请检查存储权限后重试。")
+			return
+		}
 	}
 	ok(c, 200, gin.H{"reset": true, "logged_out": selected["users"]})
 }

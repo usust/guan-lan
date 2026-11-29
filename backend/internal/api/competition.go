@@ -16,10 +16,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"huashan/internal/auth"
-	"huashan/internal/competition"
-	"huashan/internal/environment"
-	"huashan/internal/storage"
+	"guanlan/internal/auth"
+	"guanlan/internal/competition"
+	"guanlan/internal/environment"
+	"guanlan/internal/storage"
 )
 
 func (s *Server) competitions() *competition.Service { return &competition.Service{DB: s.auth.DB} }
@@ -59,6 +59,7 @@ func bindCompetition(c *gin.Context, input any) bool {
 }
 func (s *Server) registerCompetitions(secured, admin *gin.RouterGroup) {
 	s.registerTaxonomy(admin)
+	s.registerQuestionResources(admin)
 	admin.GET("/questions", func(c *gin.Context) {
 		items, err := s.competitions().ListLibrary(c.Request.Context())
 		if err != nil {
@@ -109,6 +110,14 @@ func (s *Server) registerCompetitions(secured, admin *gin.RouterGroup) {
 			return
 		}
 		ok(c, 200, result)
+	})
+	admin.GET("/sets/:id/solve-statistics", func(c *gin.Context) {
+		items, err := s.competitions().SolveStatistics(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			competitionError(c, err)
+			return
+		}
+		ok(c, 200, gin.H{"items": items})
 	})
 	admin.POST("/sets", s.saveSet)
 	admin.PUT("/sets/:id", s.saveSet)

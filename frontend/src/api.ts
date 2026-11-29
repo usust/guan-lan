@@ -1,5 +1,5 @@
 import { readVerificationStream, VerificationConnectionError, type VerificationEvent } from './runtimeVerification'
-import type { CreateUserInput, Session, SystemInfo, User, UserStatus, ChallengeSet, EnvironmentManifest, SetResponse, Ranking, Submission, RuntimeInstance } from './types'
+import type { CreateUserInput, Session, SystemInfo, User, UserStatus, ChallengeSet, EnvironmentManifest, SetResponse, PlayerScores, Ranking, Submission, RuntimeInstance } from './types'
 
 const API_BASE = '/api/v1'
 let csrfToken: string | null = null
@@ -204,10 +204,9 @@ export const api = {
   stopRuntime: (question: string) => request<unknown>(`/subtasks/${encodeURIComponent(question)}/runtime`, { method: 'DELETE' }),
   saveQuestionKnowledge: (id: string, version: number, tags: string[]) => request<{ version: number }>(`/admin/questions/${encodeURIComponent(id)}/knowledge`, { method: 'PUT', body: JSON.stringify({ version, tags }) }),
   knowledgePoints: () => request<{ items: import('./knowledgePoints').KnowledgePoint[] }>('/admin/knowledge-points'),
-  createKnowledgePoint: (name: string, parent_name = '', owner_type = '') => request('/admin/knowledge-points', { method: 'POST', body: JSON.stringify({ name, parent_name, owner_type }) }),
-  moveKnowledgePoint: (name: string, parent_name: string) => request(`/admin/knowledge-points/${encodeURIComponent(name)}/parent`, { method: 'PUT', body: JSON.stringify({ parent_name }) }),
-  linkKnowledgeTypes: (name: string, types: string[]) => request(`/admin/knowledge-points/${encodeURIComponent(name)}/types`, { method: 'PUT', body: JSON.stringify({ types }) }),
-  questionTypes: () => request<{ items: { name: string; parent_name?: string; question_count: number; usage_count: number }[]; tag_items: { name: string; parent_name?: string; question_count: number; usage_count: number }[]; tags: string[] }>('/admin/question-types'),
+  createKnowledgePoint: (name: string, parent_name = '') => request('/admin/knowledge-points', { method: 'POST', body: JSON.stringify({ name, parent_name }) }),
+  moveKnowledgePoint: (name: string, parent_name: string) => request('/admin/knowledge-points/parent', { method: 'PUT', body: JSON.stringify({ name, parent_name }) }),
+  questionTypes: () => request<{ items: { name: string; parent_name?: string; question_count: number; usage_count: number }[] }>('/admin/question-types'),
   changeTaxonomy: (kind: 'type' | 'tag', change: { source: string; target: string; mode: 'rename' | 'merge' | 'delete' }) => request<{ updated: number }>(`/admin/taxonomy/${kind}/change`, { method: 'POST', body: JSON.stringify(change) }),
   reclassifyQuestions: (category: string, items: { id: string; version: number }[]) => request<{ updated: number }>('/admin/questions/reclassify', { method: 'POST', body: JSON.stringify({ category, items }) }),
   moveQuestionType: (name: string, parent_name: string) => request(`/admin/question-types/${encodeURIComponent(name)}/parent`, { method: 'PUT', body: JSON.stringify({ parent_name }) }),
@@ -217,7 +216,9 @@ export const api = {
   sets: () => request<{ items: ChallengeSet[] }>('/sets'),
   set: (id: string) => request<SetResponse>(`/sets/${encodeURIComponent(id)}`),
   saveSet: (set: ChallengeSet, onUploadProgress?: UploadListener) => request<SetResponse>(set.id ? `/admin/sets/${encodeURIComponent(set.id)}` : '/admin/sets', {
-    method: set.id ? 'PUT' : 'POST', body: JSON.stringify(set), onUploadProgress,
+    method: set.id ? 'PUT' : 'POST',
+    body: JSON.stringify({ ...set, questions: set.questions.map(q => q.source_id ? { id: q.id, source_id: q.source_id } : q) }),
+    onUploadProgress,
   }),
   saveCompetitionInfo: (set: ChallengeSet) => request<SetResponse>(`/admin/sets/${encodeURIComponent(set.id)}/info`, {
     method: 'PUT', body: JSON.stringify({ title: set.title, description: set.description, starts_at: set.starts_at, ends_at: set.ends_at, version: set.version }),
@@ -235,6 +236,7 @@ export const api = {
   submitFlag: (id: string, flag: string) => request<{ correct: boolean; first_solve: boolean; awarded_points: number }>(`/subtasks/${encodeURIComponent(id)}/submissions`, {
     method: 'POST', body: JSON.stringify({ flag }),
   }),
+  solveStatistics: (id: string) => request<{ items: PlayerScores[] }>(`/admin/sets/${encodeURIComponent(id)}/solve-statistics`),
   leaderboard: (id: string) => request<{ items: Ranking[] }>(`/sets/${encodeURIComponent(id)}/leaderboard`),
   submissions: (id: string) => request<{ items: Submission[] }>(`/sets/${encodeURIComponent(id)}/submissions`),
   me: () => request<Session>('/auth/me'),
@@ -247,6 +249,8 @@ export const api = {
   users: () => request<{ items: User[] }>('/admin/users'),
   createUser: (input: CreateUserInput) =>
     request<unknown>('/admin/users', { method: 'POST', body: JSON.stringify(input) }),
+  updateUserRole: (id: User['id'], role: User['role']) =>
+    request<unknown>(`/admin/users/${encodeURIComponent(String(id))}/role`, { method: 'PATCH', body: JSON.stringify({ role }) }),
   updateUserStatus: (id: User['id'], status: UserStatus) =>
     request<unknown>(`/admin/users/${encodeURIComponent(String(id))}`, {
       method: 'PATCH',

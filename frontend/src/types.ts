@@ -1,5 +1,6 @@
 export interface Attachment { name: string; data: string; file_id?: string; size?: number }
-export type Role = 'ADMIN' | 'PLAYER'
+export const roleLabels = { PLAYER: '普通用户', TESTER: '测试员', ADMIN: '管理员' } as const
+export type Role = keyof typeof roleLabels
 export type UserStatus = 'ACTIVE' | 'DISABLED'
 
 export interface User {
@@ -55,9 +56,11 @@ export interface Subtask {
   id: string
   title: string
   content: string
+  difficulty?: string
   points: number
   service_key: string
   flag?: string
+  clear_flag?: boolean
   flag_configured: boolean
   solved: boolean
   attempts: number
@@ -81,6 +84,7 @@ export interface Challenge {
   subtasks: Subtask[]
 }
 export interface ChallengeSet {
+  instance_origin?: { resource_id: string; resource_version: number; archive_file: string }
   library?: boolean
   id: string
   title: string
@@ -102,6 +106,14 @@ export interface RuntimeInstance {
   expires_at?: number
   endpoints: { service: string; port: number; protocol: string; address: string }[]
 }
+export interface PlayerScores {
+  user_id: string
+  display_name: string
+  points: number
+  by_question: Record<string, number>
+  by_subtask: Record<string, number>
+}
+
 export interface Ranking {
   user_id: string
   display_name: string

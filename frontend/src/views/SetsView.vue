@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import { Calendar, Plus, Right } from '@element-plus/icons-vue'
 import { api, errorMessage } from '../api'
 import { useAuthStore } from '../stores/auth'
 import type { ChallengeSet } from '../types'
@@ -36,12 +37,11 @@ function label(item: ChallengeSet) {
   if (Date.now() >= item.ends_at) return '已结束'
   return Date.now() < item.starts_at ? '即将开放' : '进行中'
 }
-function open(item: ChallengeSet) { router.push(`/${admin.value ? 'admin' : 'player'}/sets/${item.id}`) }
+const scheduleFormat = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 onMounted(load)
 </script>
 <template>
   <section v-if="createPage">
-    <div class="page-heading"><div><p class="eyebrow">竞赛管理</p><h1>创建竞赛</h1><p class="muted">先设置竞赛信息，创建后选择题目并发布。</p></div></div>
     <el-card shadow="never"><el-form label-position="top" :disabled="creating" @submit.prevent="create">
       <el-form-item label="竞赛名称" required><el-input v-model="draft.title" maxlength="100" placeholder="请输入竞赛名称" /></el-form-item>
       <el-form-item label="竞赛介绍"><el-input v-model="draft.description" type="textarea" :rows="3" maxlength="5000" /></el-form-item>
@@ -50,19 +50,28 @@ onMounted(load)
     </el-form></el-card>
   </section>
   <section v-else>
-    <div class="page-heading">
-      <div><p class="eyebrow">{{ admin ? '内容管理' : '选手空间' }}</p><h1>{{ admin ? '竞赛管理' : '竞赛与训练' }}</h1><p class="muted">{{ admin ? '编排多阶段题目，发布后固定内容与分值。' : '选择竞赛开始解题，每个小题独立提交和计分。' }}</p></div>
-      <div class="button-row"><el-button :loading="loading" @click="load">刷新</el-button><el-button v-if="admin" type="primary" :loading="creating" @click="router.push('/admin/competitions/create')">创建竞赛</el-button></div>
+    <div v-if="admin" class="button-row page-actions">
+      <el-button type="primary" :icon="Plus" :loading="creating" @click="router.push('/admin/competitions/create')">创建竞赛</el-button>
     </div>
-    <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <el-alert v-if="error" :title="error" type="error" :closable="false" class="form-alert" />
     <div v-loading="loading" class="set-grid" :aria-busy="loading">
-      <el-card v-for="item in items" :key="item.id" shadow="hover" class="set-card">
-        <el-tag :type="item.status === 'DRAFT' ? 'info' : label(item) === '进行中' ? 'success' : 'warning'">{{ label(item) }}</el-tag>
-        <h2 class="section-gap">{{ item.title }}</h2><p class="muted description-text">{{ item.description || '暂无介绍' }}</p>
-        <p class="table-note">{{ new Date(item.starts_at).toLocaleString() }} — {{ new Date(item.ends_at).toLocaleString() }}</p>
-        <el-button class="section-gap" type="primary" plain @click="open(item)">{{ admin ? '管理内容' : '查看题目' }}</el-button>
+      <el-card v-for="item in items" :key="item.id" shadow="never" class="set-card">
+        <div class="card-heading"><h2>{{ item.title }}</h2><el-tag size="small" :type="item.status === 'DRAFT' ? 'info' : label(item) === '进行中' ? 'success' : 'warning'">{{ label(item) }}</el-tag></div>
+        <p v-if="item.description" class="muted description-text">{{ item.description }}</p>
+        <div class="set-schedule"><el-icon aria-hidden="true"><Calendar /></el-icon><span>{{ scheduleFormat.formatRange(item.starts_at, item.ends_at) }}</span></div>
+        <router-link class="set-link" :to="`/${admin ? 'admin' : 'player'}/sets/${item.id}`">{{ admin ? '管理内容' : '查看题目' }}<el-icon aria-hidden="true"><Right /></el-icon></router-link>
       </el-card>
     </div>
-    <el-empty v-if="!loading && !items.length && !error" :description="admin ? '还没有竞赛，点击创建开始编排。' : '暂时没有已发布的竞赛。'" />
+    <el-empty v-if="!loading && !items.length && !error" :description="admin ? '暂无竞赛' : '暂无已发布的竞赛'" />
   </section>
 </template>
+
+<style scoped>
+.set-card :deep(.el-card__body) { display: flex; flex-direction: column; align-items: flex-start; flex: 1; gap: 14px; }
+.set-card .card-heading { width: 100%; }
+.set-card h2 { min-width: 0; overflow-wrap: anywhere; }
+.set-card .description-text { margin: 0; font-size: 14px; }
+.set-schedule { display: flex; align-items: baseline; gap: 8px; margin-top: auto; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.set-link { display: inline-flex; align-items: center; gap: 8px; border-radius: 99px; padding: 7px 12px; background: var(--el-color-primary-light-9); color: var(--accent); font-size: 13px; }
+.set-link:hover { background: var(--selection); }
+</style>

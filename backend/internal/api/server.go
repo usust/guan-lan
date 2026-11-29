@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"database/sql"
 	"errors"
+	"log"
 	"net/http"
 	"runtime"
 	"strings"
@@ -11,9 +13,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"huashan/internal/auth"
-	dockerruntime "huashan/internal/runtime"
-	"huashan/internal/storage"
+	"guanlan/internal/auth"
+	dockerruntime "guanlan/internal/runtime"
+	"guanlan/internal/storage"
 )
 
 type Config struct {
@@ -28,6 +30,8 @@ type Config struct {
 type Server struct {
 	resetMu      sync.RWMutex
 	settingsMu   sync.Mutex
+	catalogMu    sync.Mutex
+	catalogReady bool
 	uploadLocks  sync.Map
 	auth         *auth.Service
 	root         *storage.Root
@@ -49,10 +53,21 @@ func New(service *auth.Service, root *storage.Root, cfg Config) *gin.Engine {
 	if s.runtime == nil {
 		s.runtime, _ = dockerruntime.NewManager(service.DB, root.Path, root.PlatformID, cfg.DockerEndpoint)
 	}
+	if err := s.syncCatalogs(context.Background()); err != nil {
+		log.Printf("initialize catalog files: %v", err)
+	}
 	r := gin.New()
 	r.Use(gin.Recovery())
 	r.Use(func(c *gin.Context) {
-		if c.Request.URL.Path == "/api/v1/admin/system/reset" && c.Request.Method == "POST" {
+		c.Next()
+		if c.Request.Method != "GET" && c.Request.Method != "HEAD" && c.Writer.Status() < 400 {
+			if err := s.syncCatalogs(context.Background()); err != nil {
+				log.Printf("sync catalog files: %v", err)
+			}
+		}
+	})
+	r.Use(func(c *gin.Context) {
+		if (c.Request.URL.Path == "/api/v1/admin/system/reset" || c.Request.URL.Path == "/api/v1/admin/system/reset/instances") && c.Request.Method == "POST" {
 			s.resetMu.Lock()
 			defer s.resetMu.Unlock()
 		} else {
@@ -67,11 +82,27 @@ func New(service *auth.Service, root *storage.Root, cfg Config) *gin.Engine {
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("Cache-Control", "no-store")
 		limit := int64(16 << 10)
+		if c.FullPath() == "/api/v1/admin/platform-settings/catalogs/:kind" {
+			limit = 0
+		}
 		if c.Request.URL.Path == "/api/v1/admin/platform-settings" {
 			limit = 400 << 10
 		}
-		if strings.HasPrefix(c.Request.URL.Path, "/api/v1/admin/sets") {
+		if strings.HasPrefix(c.Request.URL.Path, "/api/v1/admin/sets") || c.Request.URL.Path == "/api/v1/admin/activity-archives" {
 			limit = 2 << 20
+		}
+		if c.Request.URL.Path == "/api/v1/admin/question-resources" || strings.HasPrefix(c.Request.URL.Path, "/api/v1/admin/question-resources/") {
+			limit = 1 << 20
+			switch c.FullPath() {
+			case "/api/v1/admin/question-resources/:id/instances":
+				limit = 16 << 30
+			case "/api/v1/admin/question-resources/manifest-preview", "/api/v1/admin/question-resources/:id/manifest-preview":
+				limit = 0
+			case "/api/v1/admin/question-resources", "/api/v1/admin/question-resources/:id":
+				if c.Request.Method == "POST" || c.Request.Method == "PUT" {
+					limit = 0 // Saving a preview sends its parsed configuration as JSON.
+				}
+			}
 		}
 		if c.Request.Method == "POST" && (c.Request.URL.Path == "/api/v1/admin/packages" ||
 			(strings.HasPrefix(c.Request.URL.Path, "/api/v1/admin/sets/") && strings.HasSuffix(c.Request.URL.Path, "/package"))) {
@@ -117,10 +148,13 @@ func New(service *auth.Service, root *storage.Root, cfg Config) *gin.Engine {
 	})
 	admin.GET("/system", s.system)
 	admin.POST("/system/reset", s.resetSystem)
+	admin.POST("/system/reset/instances", s.resetInstances)
 	admin.GET("/difficulty-settings", s.difficultySettings)
 	admin.PUT("/difficulty-settings", s.saveDifficultySettings)
 	admin.GET("/platform-settings", s.platformSettings)
 	admin.PUT("/platform-settings", s.savePlatformSettings)
+	admin.GET("/platform-settings/catalogs/:kind", s.catalogFile)
+	admin.POST("/platform-settings/catalogs/:kind", s.catalogFile)
 	admin.GET("/users", func(c *gin.Context) {
 		items, err := s.auth.Users(c.Request.Context())
 		if err != nil {
@@ -131,7 +165,11 @@ func New(service *auth.Service, root *storage.Root, cfg Config) *gin.Engine {
 	})
 	admin.POST("/users", s.createUser)
 	admin.PATCH("/users/:id", s.setStatus)
+	admin.PATCH("/users/:id/role", s.setRole)
 	s.registerCompetitions(secured, admin)
+	if err := s.finishInstanceFileCleanup(); err != nil {
+		log.Printf("instance file cleanup: %v", err)
+	}
 	s.CleanPackageOrphans()
 	return r
 }
@@ -305,6 +343,20 @@ func (s *Server) setStatus(c *gin.Context) {
 		return
 	}
 	if err := s.auth.SetStatus(c.Request.Context(), c.MustGet("user").(auth.User).ID, c.Param("id"), input.Status); err != nil {
+		handleError(c, err)
+		return
+	}
+	ok(c, 200, gin.H{"updated": true})
+}
+func (s *Server) setRole(c *gin.Context) {
+	var input struct {
+		Role string `json:"role"`
+	}
+	if c.ShouldBindJSON(&input) != nil {
+		fail(c, 400, "INVALID_INPUT", "无效的用户角色")
+		return
+	}
+	if err := s.auth.SetRole(c.Request.Context(), c.MustGet("user").(auth.User).ID, c.Param("id"), input.Role); err != nil {
 		handleError(c, err)
 		return
 	}

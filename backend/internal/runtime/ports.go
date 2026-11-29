@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"huashan/internal/environment"
+	"guanlan/internal/environment"
 )
 
 // publishedEndpoints checks local listeners without depending on public DNS or NAT hairpinning.

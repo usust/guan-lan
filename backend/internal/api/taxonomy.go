@@ -1,16 +1,26 @@
 package api
 
 import (
-	"encoding/json"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
-	"huashan/internal/competition"
+	"guanlan/internal/competition"
 )
 
 func (s *Server) registerTaxonomy(admin *gin.RouterGroup) {
 	s.registerKnowledge(admin)
+	admin.PUT("/taxonomy/:kind/placement", func(c *gin.Context) {
+		var input competition.TaxonomyPlacement
+		if !bindCompetition(c, &input) {
+			return
+		}
+		if err := s.competitions().PlaceTaxonomy(c.Request.Context(), actor(c), c.Param("kind"), input); err != nil {
+			competitionError(c, err)
+			return
+		}
+		ok(c, 200, gin.H{"updated": true})
+	})
 	admin.PUT("/question-types/:name/parent", func(c *gin.Context) {
 		var input struct {
 			Parent string `json:"parent_name"`
@@ -52,7 +62,11 @@ func (s *Server) registerTaxonomy(admin *gin.RouterGroup) {
 		ok(c, 200, gin.H{"updated": count})
 	})
 	admin.GET("/question-types", func(c *gin.Context) {
-		rows, err := s.auth.DB.QueryContext(c.Request.Context(), `SELECT t.name, COALESCE(t.parent_name,''), (SELECT count(*) FROM challenges q JOIN question_library l ON l.set_id=q.set_id WHERE q.category=t.name COLLATE NOCASE), (SELECT count(*) FROM challenges q WHERE q.category=t.name COLLATE NOCASE), (SELECT count(*) FROM knowledge_points k WHERE k.owner_type=t.name) FROM question_types t ORDER BY t.name COLLATE NOCASE`)
+		rows, err := s.auth.DB.QueryContext(c.Request.Context(), `SELECT t.name,COALESCE(t.parent_name,''),
+		 (SELECT count(*) FROM challenges q JOIN question_library l ON l.set_id=q.set_id WHERE q.category=t.name COLLATE NOCASE),
+		 (SELECT count(*) FROM resolved_questions q WHERE q.category=t.name COLLATE NOCASE) +
+		 (SELECT count(*) FROM current_question_resources WHERE json_extract(snapshot_json,'$.category')=t.name COLLATE NOCASE)
+		 FROM question_types t ORDER BY t.position,t.name COLLATE NOCASE`)
 		if err != nil {
 			handleError(c, err)
 			return
@@ -61,65 +75,18 @@ func (s *Server) registerTaxonomy(admin *gin.RouterGroup) {
 		items := []gin.H{}
 		for rows.Next() {
 			var name, parent string
-			var library, total, knowledge int
-			if err = rows.Scan(&name, &parent, &library, &total, &knowledge); err != nil {
+			var library, total int
+			if err = rows.Scan(&name, &parent, &library, &total); err != nil {
 				handleError(c, err)
 				return
 			}
-			items = append(items, gin.H{"name": name, "parent_name": parent, "knowledge_count": knowledge, "question_count": library, "usage_count": total})
+			items = append(items, gin.H{"name": name, "parent_name": parent, "question_count": library, "usage_count": total})
 		}
 		if err = rows.Err(); err != nil {
 			handleError(c, err)
 			return
 		}
-		rows.Close()
-		tags := []string{}
-		seen := map[string]bool{}
-		stats := map[string]gin.H{}
-		tagRows, err := s.auth.DB.QueryContext(c.Request.Context(), "SELECT tags_json,EXISTS(SELECT 1 FROM question_library l WHERE l.set_id=c.set_id) FROM challenges c")
-		if err != nil {
-			handleError(c, err)
-			return
-		}
-		defer tagRows.Close()
-		for tagRows.Next() {
-			var raw string
-			var library bool
-			if err = tagRows.Scan(&raw, &library); err != nil {
-				handleError(c, err)
-				return
-			}
-			var values []string
-			if err = json.Unmarshal([]byte(raw), &values); err != nil {
-				handleError(c, err)
-				return
-			}
-			local := map[string]bool{}
-			for _, tag := range values {
-				key := strings.ToLower(tag)
-				if !seen[key] {
-					seen[key] = true
-					tags = append(tags, tag)
-					stats[key] = gin.H{"name": tag, "question_count": 0, "usage_count": 0}
-				}
-				if !local[key] {
-					local[key] = true
-					stats[key]["usage_count"] = stats[key]["usage_count"].(int) + 1
-					if library {
-						stats[key]["question_count"] = stats[key]["question_count"].(int) + 1
-					}
-				}
-			}
-		}
-		if err = tagRows.Err(); err != nil {
-			handleError(c, err)
-			return
-		}
-		tagItems := []gin.H{}
-		for _, tag := range tags {
-			tagItems = append(tagItems, stats[strings.ToLower(tag)])
-		}
-		ok(c, 200, gin.H{"items": items, "tags": tags, "tag_items": tagItems})
+		ok(c, 200, gin.H{"items": items})
 	})
 	admin.POST("/question-types", func(c *gin.Context) {
 		var input struct {
@@ -157,7 +124,10 @@ func (s *Server) registerTaxonomy(admin *gin.RouterGroup) {
 		ok(c, 201, gin.H{"name": input.Name})
 	})
 	admin.DELETE("/question-types/:name", func(c *gin.Context) {
-		result, err := s.auth.DB.ExecContext(c.Request.Context(), `DELETE FROM question_types WHERE name=? AND NOT EXISTS(SELECT 1 FROM challenges WHERE category=question_types.name COLLATE NOCASE) AND NOT EXISTS(SELECT 1 FROM knowledge_points k WHERE k.owner_type=question_types.name) AND NOT EXISTS(SELECT 1 FROM question_types child WHERE child.parent_name=question_types.name)`, c.Param("name"))
+		result, err := s.auth.DB.ExecContext(c.Request.Context(), `DELETE FROM question_types WHERE name=?
+		 AND NOT EXISTS(SELECT 1 FROM challenges WHERE category=question_types.name COLLATE NOCASE)
+		 AND NOT EXISTS(SELECT 1 FROM question_types child WHERE child.parent_name=question_types.name)
+		 AND NOT EXISTS(SELECT 1 FROM current_question_resources WHERE json_extract(snapshot_json,'$.category')=question_types.name COLLATE NOCASE)`, c.Param("name"))
 		if err != nil {
 			handleError(c, err)
 			return

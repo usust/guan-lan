@@ -48,10 +48,10 @@ coverage/
 # Go 本地构建产物与工作区配置
 /backend/bin/
 /backend/tmp/
-/backend/cmd/huashan/huashan
-/backend/cmd/huashan/huashan.exe
-/backend/huashan
-/backend/huashan.exe
+/backend/cmd/guanlan/guanlan
+/backend/cmd/guanlan/guanlan.exe
+/backend/guanlan
+/backend/guanlan.exe
 go.work
 go.work.sum
 # internal/runtime/gateway-linux-* 被 go:embed 引用，需要保留。
@@ -63,7 +63,7 @@ go.work.sum
 !.env.*.example
 !.env.sample
 !.env.template
-# config.ini
+config.ini
 !config.example.ini
 
 # 日志与运行时文件

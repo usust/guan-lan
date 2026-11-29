@@ -8,73 +8,42 @@ import (
 )
 
 type KnowledgePoint struct {
-	Owner         string   `json:"owner_type"`
-	Name          string   `json:"name"`
-	Parent        string   `json:"parent_name"`
-	Types         []string `json:"types"`
-	QuestionCount int      `json:"question_count"`
-	UsageCount    int      `json:"usage_count"`
+	Name          string `json:"name"`
+	Parent        string `json:"parent_name"`
+	QuestionCount int    `json:"question_count"`
+	UsageCount    int    `json:"usage_count"`
 }
 
 func (s *Service) KnowledgePoints(ctx context.Context) ([]KnowledgePoint, error) {
-	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `WITH counts AS (
+	rows, err := s.DB.QueryContext(ctx, `WITH counts AS (
  SELECT j.value COLLATE NOCASE AS name,count(DISTINCT c.id) AS usage_count,
  count(DISTINCT CASE WHEN l.set_id IS NOT NULL THEN c.id END) AS question_count
- FROM challenges c LEFT JOIN question_library l ON l.set_id=c.set_id
+ FROM resolved_questions c LEFT JOIN question_library l ON l.set_id=c.set_id
  JOIN json_each(c.tags_json) j GROUP BY j.value COLLATE NOCASE
- ) SELECT k.name,COALESCE(k.parent_name,''),COALESCE(k.owner_type,''),COALESCE(n.question_count,0),COALESCE(n.usage_count,0)
- FROM knowledge_points k LEFT JOIN counts n ON n.name=k.name COLLATE NOCASE ORDER BY k.name`)
+ ), resource_counts AS (
+ SELECT j.value COLLATE NOCASE AS name,count(DISTINCT r.id) AS usage_count
+ FROM current_question_resources r
+ JOIN json_each(r.snapshot_json,'$.config.problems') p
+ JOIN json_each(p.value,'$.knowledge_points') j
+ GROUP BY j.value COLLATE NOCASE
+ ) SELECT k.name,COALESCE(k.parent_name,''),COALESCE(n.question_count,0),COALESCE(n.usage_count,0)+COALESCE(r.usage_count,0)
+ FROM knowledge_points k LEFT JOIN counts n ON n.name=k.name COLLATE NOCASE
+ LEFT JOIN resource_counts r ON r.name=k.name COLLATE NOCASE ORDER BY k.position,k.name`)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	items := []KnowledgePoint{}
-	indices := map[string]int{}
 	for rows.Next() {
 		var p KnowledgePoint
-		p.Types = []string{}
-		if err = rows.Scan(&p.Name, &p.Parent, &p.Owner, &p.QuestionCount, &p.UsageCount); err != nil {
-			rows.Close()
+		if err = rows.Scan(&p.Name, &p.Parent, &p.QuestionCount, &p.UsageCount); err != nil {
 			return nil, err
 		}
-		indices[p.Name] = len(items)
 		items = append(items, p)
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	rows, err = tx.QueryContext(ctx, "SELECT point_name,type_name FROM knowledge_point_types ORDER BY type_name")
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var point, category string
-		if err = rows.Scan(&point, &category); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if i, ok := indices[point]; ok {
-			items[i].Types = append(items[i].Types, category)
-		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	for i := range items {
-		if items[i].Owner != "" {
-			items[i].Types = []string{items[i].Owner}
-		}
-	}
-	return items, tx.Commit()
+	return items, rows.Err()
 }
+
 func checkKnowledgeParent(ctx context.Context, tx *sql.Tx, source, parent string) error {
 	seen := map[string]bool{}
 	for parent != "" {
@@ -91,8 +60,8 @@ func checkKnowledgeParent(ctx context.Context, tx *sql.Tx, source, parent string
 	return nil
 }
 
-// Creating and moving never modifies question content; links are recommendations.
-func (s *Service) SetKnowledge(ctx context.Context, actor, name, parent string, create bool, requestedOwner ...string) error {
+// SetKnowledge changes the knowledge hierarchy without modifying questions.
+func (s *Service) SetKnowledge(ctx context.Context, actor, name, parent string, create bool) error {
 	name = strings.TrimSpace(name)
 	parent = strings.TrimSpace(parent)
 	if !ValidTaxonomyName(name, false) {
@@ -113,37 +82,8 @@ func (s *Service) SetKnowledge(ctx context.Context, actor, name, parent string, 
 		}
 		parentValue = parent
 	}
-	owner := ""
-	if len(requestedOwner) > 0 {
-		owner = strings.TrimSpace(requestedOwner[0])
-	}
-	if parent != "" {
-		var inherited sql.NullString
-		if err = tx.QueryRowContext(ctx, "SELECT owner_type FROM knowledge_points WHERE name=?", parent).Scan(&inherited); err != nil {
-			return err
-		}
-		if inherited.String == "" {
-			return invalid("请先设置上级知识点的归属题型")
-		}
-		if owner != "" && !strings.EqualFold(owner, inherited.String) {
-			return invalid("子知识点必须继承上级的归属题型")
-		}
-		owner = inherited.String
-	} else if !create && owner == "" {
-		var prior sql.NullString
-		if err = tx.QueryRowContext(ctx, "SELECT owner_type FROM knowledge_points WHERE name=?", name).Scan(&prior); err != nil {
-			return err
-		}
-		owner = prior.String
-	}
-	if owner == "" {
-		return invalid("请选择知识点的归属题型")
-	}
-	if err = tx.QueryRowContext(ctx, "SELECT name FROM question_types WHERE name=?", owner).Scan(&owner); err != nil {
-		return invalid("归属题型不存在")
-	}
 	if create {
-		r, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO knowledge_points(name,parent_name,owner_type) VALUES(?,?,?)", name, parentValue, owner)
+		r, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO knowledge_points(name,parent_name) VALUES(?,?)", name, parentValue)
 		if e != nil {
 			return e
 		}
@@ -161,72 +101,7 @@ func (s *Service) SetKnowledge(ctx context.Context, actor, name, parent string, 
 			return sql.ErrNoRows
 		}
 	}
-	if err = assignKnowledgeOwner(ctx, tx, name, owner); err != nil {
-		return err
-	}
 	if err = audit(ctx, tx, actor, "knowledge.structure", name+" -> "+parent); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// assignKnowledgeOwner moves ownership of an entire subtree atomically.
-func assignKnowledgeOwner(ctx context.Context, tx *sql.Tx, name, owner string) error {
-	rows, err := tx.QueryContext(ctx, `WITH RECURSIVE subtree(name) AS (SELECT name FROM knowledge_points WHERE name=? UNION ALL SELECT k.name FROM knowledge_points k JOIN subtree s ON k.parent_name=s.name) SELECT name FROM subtree`, name)
-	if err != nil {
-		return err
-	}
-	names := []string{}
-	for rows.Next() {
-		var n string
-		if err = rows.Scan(&n); err != nil {
-			rows.Close()
-			return err
-		}
-		names = append(names, n)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, n := range names {
-		if _, err = tx.ExecContext(ctx, "UPDATE knowledge_points SET owner_type=? WHERE name=?", owner, n); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, "DELETE FROM knowledge_point_types WHERE point_name=?", n); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO knowledge_point_types(point_name,type_name) VALUES(?,?)", n, owner); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-func (s *Service) LinkKnowledgeTypes(ctx context.Context, actor, name string, types []string) error {
-	if len(types) != 1 {
-		return invalid("每个知识点必须归属一个题型")
-	}
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = tx.QueryRowContext(ctx, "SELECT name FROM knowledge_points WHERE name=?", name).Scan(&name); err != nil {
-		return err
-	}
-	owner := types[0]
-	if err = tx.QueryRowContext(ctx, "SELECT name FROM question_types WHERE name=?", owner).Scan(&owner); err != nil {
-		return invalid("归属题型不存在")
-	}
-	// A subtree assigned elsewhere becomes a root under its new owning type.
-	if _, err = tx.ExecContext(ctx, `UPDATE knowledge_points SET parent_name=NULL WHERE name=? AND parent_name IS NOT NULL AND NOT EXISTS(SELECT 1 FROM knowledge_points p WHERE p.name=knowledge_points.parent_name AND p.owner_type=?)`, name, owner); err != nil {
-		return err
-	}
-	if err = assignKnowledgeOwner(ctx, tx, name, owner); err != nil {
-		return err
-	}
-	if err = audit(ctx, tx, actor, "knowledge.owner", name+" -> "+owner); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -67,10 +67,6 @@ func (s *Service) ChangeTaxonomy(ctx context.Context, actor, kind string, change
 			if _, err = tx.ExecContext(ctx, "UPDATE question_types SET parent_name=? WHERE parent_name=?", change.Target, change.Source); err != nil {
 				return 0, err
 			}
-			if _, err = tx.ExecContext(ctx, "UPDATE knowledge_point_types SET type_name=? WHERE type_name=?", change.Target, change.Source); err != nil {
-				return 0, err
-			}
-
 		}
 	}
 	if kind == "tag" {
@@ -100,10 +96,6 @@ func (s *Service) ChangeTaxonomy(ctx context.Context, actor, kind string, change
 			if _, err = tx.ExecContext(ctx, "UPDATE knowledge_points SET parent_name=? WHERE parent_name=?", change.Target, change.Source); err != nil {
 				return 0, err
 			}
-			if _, err = tx.ExecContext(ctx, "UPDATE knowledge_point_types SET point_name=? WHERE point_name=?", change.Target, change.Source); err != nil {
-				return 0, err
-			}
-
 		} else {
 			var children int
 			if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM knowledge_points WHERE parent_name=?", change.Source).Scan(&children); err != nil {
@@ -184,19 +176,12 @@ func (s *Service) ChangeTaxonomy(ctx context.Context, actor, kind string, change
 			return 0, err
 		}
 	}
-	if kind == "type" && change.Mode == "rename" {
-		if _, err = tx.ExecContext(ctx, "UPDATE knowledge_points SET owner_type=? WHERE owner_type=?", change.Target, change.Source); err != nil {
-			return 0, err
-		}
+	resourceCount, err := changeResourceTaxonomy(ctx, tx, actor, kind, change)
+	if err != nil {
+		return 0, err
 	}
 	if kind == "type" && change.Mode == "merge" {
-		if _, err = tx.ExecContext(ctx, "UPDATE knowledge_points SET owner_type=? WHERE owner_type=?", change.Target, change.Source); err != nil {
-			return 0, err
-		}
 		if _, err = tx.ExecContext(ctx, "UPDATE question_types SET parent_name=? WHERE parent_name=?", change.Target, change.Source); err != nil {
-			return 0, err
-		}
-		if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO knowledge_point_types(point_name,type_name) SELECT point_name,? FROM knowledge_point_types WHERE type_name=?", change.Target, change.Source); err != nil {
 			return 0, err
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM question_types WHERE name=?", change.Source); err != nil {
@@ -204,16 +189,6 @@ func (s *Service) ChangeTaxonomy(ctx context.Context, actor, kind string, change
 		}
 	}
 	if kind == "tag" && change.Mode == "merge" {
-		var owner sql.NullString
-		if err = tx.QueryRowContext(ctx, "SELECT owner_type FROM knowledge_points WHERE name=?", change.Target).Scan(&owner); err != nil {
-			return 0, err
-		}
-		if owner.String == "" {
-			return 0, invalid("请先设置目标知识点的归属题型")
-		}
-		if err = assignKnowledgeOwner(ctx, tx, change.Source, owner.String); err != nil {
-			return 0, err
-		}
 		if _, err = tx.ExecContext(ctx, "UPDATE knowledge_points SET parent_name=? WHERE parent_name=?", change.Target, change.Source); err != nil {
 			return 0, err
 		}
@@ -226,7 +201,7 @@ func (s *Service) ChangeTaxonomy(ctx context.Context, actor, kind string, change
 	if err = audit(ctx, tx, actor, "taxonomy."+kind+"."+change.Mode, change.Source+" -> "+change.Target); err != nil {
 		return 0, err
 	}
-	return len(updates), tx.Commit()
+	return len(updates) + resourceCount, tx.Commit()
 }
 
 type LibrarySelection struct {

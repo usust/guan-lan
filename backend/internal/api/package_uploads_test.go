@@ -15,10 +15,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"huashan/internal/auth"
-	"huashan/internal/database"
-	"huashan/internal/environment"
-	"huashan/internal/storage"
+	"guanlan/internal/auth"
+	"guanlan/internal/database"
+	"guanlan/internal/environment"
+	"guanlan/internal/storage"
 )
 
 func TestValidateDockerPackageUpload(t *testing.T) {

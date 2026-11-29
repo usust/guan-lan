@@ -29,42 +29,34 @@ func (s *Server) registerKnowledge(admin *gin.RouterGroup) {
 	admin.POST("/knowledge-points", func(c *gin.Context) {
 		var input struct {
 			Name   string `json:"name"`
-			Owner  string `json:"owner_type"`
 			Parent string `json:"parent_name"`
 		}
 		if !bindCompetition(c, &input) {
 			return
 		}
-		if err := s.competitions().SetKnowledge(c.Request.Context(), actor(c), input.Name, input.Parent, true, input.Owner); err != nil {
+		if err := s.competitions().SetKnowledge(c.Request.Context(), actor(c), input.Name, input.Parent, true); err != nil {
 			competitionError(c, err)
 			return
 		}
 		ok(c, 201, gin.H{"created": true})
 	})
-	admin.PUT("/knowledge-points/:name/parent", func(c *gin.Context) {
+	moveKnowledgePoint := func(c *gin.Context) {
 		var input struct {
+			Name   string `json:"name"`
 			Parent string `json:"parent_name"`
 		}
 		if !bindCompetition(c, &input) {
 			return
 		}
-		if err := s.competitions().SetKnowledge(c.Request.Context(), actor(c), c.Param("name"), input.Parent, false); err != nil {
+		if name := c.Param("name"); name != "" {
+			input.Name = name
+		}
+		if err := s.competitions().SetKnowledge(c.Request.Context(), actor(c), input.Name, input.Parent, false); err != nil {
 			competitionError(c, err)
 			return
 		}
 		ok(c, 200, gin.H{"updated": true})
-	})
-	admin.PUT("/knowledge-points/:name/types", func(c *gin.Context) {
-		var input struct {
-			Types []string `json:"types"`
-		}
-		if !bindCompetition(c, &input) {
-			return
-		}
-		if err := s.competitions().LinkKnowledgeTypes(c.Request.Context(), actor(c), c.Param("name"), input.Types); err != nil {
-			competitionError(c, err)
-			return
-		}
-		ok(c, 200, gin.H{"updated": true})
-	})
+	}
+	admin.PUT("/knowledge-points/:name/parent", moveKnowledgePoint)
+	admin.PUT("/knowledge-points/parent", moveKnowledgePoint)
 }

@@ -61,7 +61,7 @@ function apply() {
 </script>
 
 <template>
-  <el-dialog :model-value="true" title="编辑系统" width="720px" :close-on-click-modal="false" @close="emit('close')">
+  <el-dialog append-to-body :model-value="true" title="编辑系统" width="720px" :close-on-click-modal="false" @close="emit('close')">
     <el-form label-position="top" @submit.prevent="apply">
       <div class="two-columns">
         <el-form-item label="系统名称"><el-input v-model="service.name" maxlength="128" placeholder="例如：财务系统" /></el-form-item>
@@ -72,8 +72,7 @@ function apply() {
       <details class="system-technical-details">
         <summary>高级选项</summary>
         <el-checkbox v-model="service.resource_limits_enabled">启用资源限制</el-checkbox>
-        <p class="muted">默认均为无限。拖动选择常用档位，最右端为无限；CPU 按整核设置，内存从 0.5 GB 起每 0.5 GB 一档。</p>
-        <p v-if="service.resource_limits_enabled && hostCPUs" class="muted">Docker 主机可用 {{ hostCPUs }} 个逻辑核；CPU 配额为共享算力上限。</p>
+        <p v-if="service.resource_limits_enabled && hostCPUs" class="muted">主机可用 {{ hostCPUs }} 个逻辑核。</p>
         <div v-if="service.resource_limits_enabled" class="two-columns">
           <ResourceLimitSlider v-model="service.cpu" label="CPU" unit="核" :presets="cpuLimits" />
           <ResourceLimitSlider v-model="service.memory_mb" label="内存" unit="GB" :presets="memoryLimits" :divisor="1024" />
@@ -103,7 +102,6 @@ function apply() {
           <el-descriptions-item label="镜像 SHA256">{{ image?.sha256 }}</el-descriptions-item>
         </el-descriptions>
       </details>
-      <p class="muted">系统已自动关联上传的 TAR 文件。应用修改后需重新测试。</p>
     </el-form>
     <template #footer><el-button @click="emit('close')">取消</el-button><el-button type="primary" @click="apply">应用修改</el-button></template>
   </el-dialog>

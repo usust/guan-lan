@@ -60,6 +60,51 @@ var knowledgeOwnershipSQL string
 //go:embed migrations/017_difficulties.sql
 var difficultiesSQL string
 
+//go:embed migrations/018_subtask_difficulty.sql
+var subtaskDifficultySQL string
+
+//go:embed migrations/019_independent_knowledge_points.sql
+var independentKnowledgePointsSQL string
+
+//go:embed migrations/020_subtask_flag_text.sql
+var subtaskFlagTextSQL string
+
+//go:embed migrations/021_reset_subtask_flags.sql
+var resetSubtaskFlagsSQL string
+
+//go:embed migrations/022_user_roles.sql
+var userRolesSQL string
+
+//go:embed migrations/023_library_flag_sync.sql
+var libraryFlagSyncSQL string
+
+//go:embed migrations/024_competition_question_references.sql
+var competitionQuestionReferencesSQL string
+
+//go:embed migrations/025_question_resources.sql
+var questionResourcesSQL string
+
+//go:embed migrations/026_question_resource_history.sql
+var questionResourceHistorySQL string
+
+//go:embed migrations/027_question_resource_manifest.sql
+var questionResourceManifestSQL string
+
+//go:embed migrations/028_manifest_difficulty_numbers.sql
+var manifestDifficultyNumbersSQL string
+
+//go:embed migrations/029_taxonomy_order.sql
+var taxonomyOrderSQL string
+
+//go:embed migrations/030_nine_difficulty_levels.sql
+var nineDifficultyLevelsSQL string
+
+//go:embed migrations/031_question_instance_origins.sql
+var questionInstanceOriginsSQL string
+
+//go:embed migrations/032_instance_file_cleanup.sql
+var instanceFileCleanupSQL string
+
 type migration struct{ sql string }
 
 // All schema changes and ledger updates share a transaction. The caller holds
@@ -95,7 +140,7 @@ func migrate(db *sql.DB, platformID string, migrations []migration) error {
 		if identity != platformID {
 			return fmt.Errorf("database belongs to a different platform root")
 		}
-		if err = validateLegacySchema(tx); err != nil {
+		if err = validateLegacySchema(tx, version); err != nil {
 			return err
 		}
 	}
@@ -149,6 +194,15 @@ func migrate(db *sql.DB, platformID string, migrations []migration) error {
 			return err
 		}
 	}
+	if version < len(migrations) {
+		var violations int
+		if err = tx.QueryRow("SELECT count(*) FROM pragma_foreign_key_check").Scan(&violations); err != nil {
+			return err
+		}
+		if violations != 0 {
+			return fmt.Errorf("migration left %d foreign key violations", violations)
+		}
+	}
 	return tx.Commit()
 }
 
@@ -156,7 +210,7 @@ func checksum(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s
 
 // Legacy v1 was created by the same DDL with IF NOT EXISTS. Check the full
 // table/index definitions, not merely the presence of similarly named columns.
-func validateLegacySchema(tx *sql.Tx) error {
+func validateLegacySchema(tx *sql.Tx, version int) error {
 	normalize := func(s string) string {
 		s = strings.ReplaceAll(strings.ToLower(s), "if not exists", "")
 		return strings.Join(strings.Fields(s), "")
@@ -170,6 +224,10 @@ func validateLegacySchema(tx *sql.Tx) error {
 		var actual string
 		if err := tx.QueryRow("SELECT sql FROM sqlite_master WHERE name=?", name).Scan(&actual); err != nil {
 			return fmt.Errorf("incomplete database schema: %s: %w", name, err)
+		}
+		if name == "users" && version >= 22 {
+			statement = strings.Replace(statement, "'ADMIN','PLAYER'", "'ADMIN','TESTER','PLAYER'", 1)
+			actual = strings.Replace(actual, `"users"`, "users", 1)
 		}
 		if normalize(actual) != normalize(statement) {
 			return fmt.Errorf("unexpected database schema: %s", name)

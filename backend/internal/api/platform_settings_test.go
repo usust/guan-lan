@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
-	"huashan/internal/auth"
-	"huashan/internal/database"
-	"huashan/internal/storage"
+	"guanlan/internal/auth"
+	"guanlan/internal/database"
+	"guanlan/internal/storage"
 )
 
 func TestPlatformSettings(t *testing.T) {
@@ -60,6 +63,30 @@ func TestPlatformSettings(t *testing.T) {
 		handler.ServeHTTP(w, req)
 		return w
 	}
+	t.Run("catalog files", func(t *testing.T) {
+		const url = "/admin/platform-settings/catalogs/"
+		for _, kind := range []string{"question-attributes", "question-resources", "activity-archives"} {
+			if w := call("GET", url+kind, "", player, ""); w.Code != 403 {
+				t.Fatal(w.Code)
+			}
+			w := call("GET", url+kind, "", token, "")
+			var exported struct{ Data struct{ YAML string } }
+			if err := json.Unmarshal(w.Body.Bytes(), &exported); err != nil || w.Code != 200 || !strings.Contains(exported.Data.YAML, "kind: "+kind) {
+				t.Fatal(w.Code, err)
+			}
+			if w = call("POST", url+kind, exported.Data.YAML, token, ""); w.Code != 403 {
+				t.Fatal(w.Code)
+			}
+			if w = call("POST", url+kind, exported.Data.YAML, token, csrf); w.Code != 200 {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		}
+		w := call("POST", "/admin/knowledge-points", `{"name":"文件同步测试"}`, token, csrf)
+		contents, err := os.ReadFile(filepath.Join(root.Path, "config", "question-attributes.yaml"))
+		if w.Code >= 300 || err != nil || !bytes.Contains(contents, []byte("文件同步测试")) {
+			t.Fatal(w.Code, err)
+		}
+	})
 	t.Run("difficulty settings", func(t *testing.T) {
 		if w := call("GET", "/difficulties", "", "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "简单") {
 			t.Fatal(w.Code, w.Body.String())
@@ -77,42 +104,65 @@ func TestPlatformSettings(t *testing.T) {
 				t.Fatal(w.Code, w.Body.String())
 			}
 		}
-		if w := call("PUT", "/admin/difficulty-settings", `{"EASY":" 入门 ","MEDIUM":"进阶","HARD":"挑战"}`, token, csrf); w.Code != 200 {
-			t.Fatal(w.Code, w.Body.String())
-		}
-		// A new handler must read the saved settings from the database.
-		req := httptest.NewRequest("GET", "/api/v1/difficulties", nil)
-		w := httptest.NewRecorder()
-		New(service, root, cfg).ServeHTTP(w, req)
-		if w.Code != 200 || !strings.Contains(w.Body.String(), `"EASY":"入门"`) {
-			t.Fatal(w.Code, w.Body.String())
-		}
-		if w := call("PUT", "/admin/difficulty-settings", `{"CUSTOM_TEST":"专家"}`, token, csrf); w.Code != 200 {
-			t.Fatal(w.Code, w.Body.String())
-		}
-		if w := call("GET", "/difficulties", "", "", ""); w.Code != 200 || strings.Contains(w.Body.String(), `"EASY"`) || !strings.Contains(w.Body.String(), "专家") {
-			t.Fatal(w.Code, w.Body.String())
-		}
-		if _, err := db.Exec(`INSERT INTO challenge_sets VALUES('difficulty-test','test','','DRAFT',0,1,1,0,0)`); err != nil {
+		var result struct{ Data difficultyScale }
+		w := call("GET", "/difficulties?ordered=1", "", "", "")
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec(`INSERT INTO challenges(id,set_id,title,description,category,difficulty,position,environment_json) VALUES('difficulty-q','difficulty-test','test','','WEB','CUSTOM_TEST',0,'null')`); err != nil {
-			t.Fatal(err)
+		previous := result.Data
+		if len(previous.Order) != 9 || previous.Order[1] != "EASY" || previous.Order[4] != "MEDIUM" || previous.Order[7] != "HARD" {
+			t.Fatal(previous)
 		}
-		if w := call("PUT", "/admin/difficulty-settings", `{"EASY":"简单"}`, token, csrf); w.Code != 409 {
-			t.Fatal(w.Code, w.Body.String())
+		apply := func(scale difficultyScale, want int) {
+			t.Helper()
+			payload, _ := json.Marshal(map[string]any{"settings": scale.Settings, "order": scale.Order, "previous": previous})
+			if w := call("PUT", "/admin/difficulty-settings?ordered=1", string(payload), token, csrf); w.Code != want {
+				t.Fatal(w.Code, w.Body.String())
+			}
 		}
-		if w := call("PUT", "/admin/difficulty-settings", `{"CUSTOM_TEST":"大师"}`, token, csrf); w.Code != 200 {
-			t.Fatal(w.Code, w.Body.String())
+		bad := difficultyScale{Settings: maps.Clone(previous.Settings), Order: slices.Clone(previous.Order)}
+		bad.Order[0], bad.Order[1] = bad.Order[1], bad.Order[0]
+		apply(bad, 400)
+		bad.Order = previous.Order
+		bad.Settings["EASY-1"] = "简单"
+		apply(bad, 400)
+		updated := difficultyScale{Settings: maps.Clone(previous.Settings), Order: previous.Order}
+		updated.Settings["EASY-1"] = "入门"
+		updated.Settings["EASY"] = "基础"
+		updated.Settings["MEDIUM"] = "进阶"
+		updated.Settings["HARD"] = "挑战"
+		apply(updated, 200)
+		apply(updated, 409)
+		w = call("GET", "/difficulties?ordered=1", "", "", "")
+		var saved struct{ Data difficultyScale }
+		if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil || !maps.Equal(saved.Data.Settings, updated.Settings) || !slices.Equal(saved.Data.Order, updated.Order) {
+			t.Fatal(w.Body.String(), err)
 		}
-		if w := call("GET", "/difficulties", "", "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "大师") {
-			t.Fatal(w.Code, w.Body.String())
+		if w := call("PUT", "/admin/taxonomy/difficulty/placement", `{"source":"EASY","target":"HARD","placement":"after"}`, token, csrf); w.Code != 400 {
+			t.Fatal(w.Code)
 		}
 
 	})
-	if w := call("GET", "/platform", "", "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "华山平台") || strings.Contains(w.Body.String(), root.Path) {
+	if w := call("GET", "/platform", "", "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "观澜") || !strings.Contains(w.Body.String(), "观水有术，必观其澜。") || strings.Contains(w.Body.String(), root.Path) {
 		t.Fatal(w.Code, w.Body.String())
 	}
+	t.Run("saved branding from before the rename", func(t *testing.T) {
+		file := filepath.Join(root.Path, "config", "platform.json")
+		for _, tc := range []struct{ body, name, slogan string }{
+			{`{"name":"华山平台","description":"竞赛与训练","icon":"custom"}`, "观澜", "观水有术，必观其澜。"},
+			{`{"name":"校内训练场","description":"竞赛与训练","icon":"custom"}`, "校内训练场", "观水有术，必观其澜。"},
+			{`{"name":"华山平台","description":"","icon":"custom"}`, "观澜", ""},
+		} {
+			if err := os.WriteFile(file, []byte(tc.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			w := call("GET", "/platform", "", "", "")
+			var response struct{ Data platformSettings }
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Data != (platformSettings{Name: tc.name, Description: tc.slogan, Icon: "custom"}) {
+				t.Fatal(w.Body.String(), err)
+			}
+		}
+	})
 	for _, tc := range []struct {
 		session string
 		code    int
@@ -143,5 +193,11 @@ func TestPlatformSettings(t *testing.T) {
 	w = call("GET", "/admin/platform-settings", "", token, "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), filepath.Join(root.Path, "config")) || !strings.Contains(w.Body.String(), cfg.ConfigFile) {
 		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := call("PUT", "/admin/platform-settings", `{"name":"观澜","description":"竞赛与训练"}`, token, csrf); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := call("GET", "/platform", "", "", ""); !strings.Contains(w.Body.String(), "竞赛与训练") {
+		t.Fatal(w.Body.String())
 	}
 }

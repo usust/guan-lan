@@ -59,7 +59,15 @@ it('allows only administrators to create competitions', () => {
   expect(routeRedirect('/admin/competitions/create', null)).toBe('/login')
 })
 
-it.each(['/admin/settings', '/admin/settings/platform'])(
+it.each(['/admin/question-resources', '/admin/question-resources/resource-1', '/admin/activity-archives', '/admin/activity-archives/archive-1'])(
+  'restricts catalog and archive routes to administrators: %s', path => {
+    expect(routeRedirect(path, admin)).toBeUndefined()
+    expect(routeRedirect(path, player)).toBe('/player')
+    expect(routeRedirect(path, null)).toBe('/login')
+  },
+)
+
+it.each(['/admin/settings', '/admin/settings/platform', '/admin/platform/basic', '/admin/platform/data', '/admin/platform/storage', '/admin/platform/runtime'])(
   'restricts platform settings to administrators: %s', path => {
     expect(routeRedirect(path, admin)).toBeUndefined()
     expect(routeRedirect(path, player)).toBe('/player')

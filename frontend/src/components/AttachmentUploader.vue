@@ -60,7 +60,6 @@ onUnmounted(pause)
       <el-progress :percentage="percentage" :status="status === 'error' ? 'exception' : undefined" />
       <p>{{ formatUploadBytes(progress.loaded) }} / {{ formatUploadBytes(progress.total) }}<template v-if="status === 'uploading' && progress.phase === 'uploading'"> · {{ formatUploadBytes(progress.speed) }}/s · 预计剩余 {{ formatUploadTime(progress.remaining) }}</template></p>
       <p v-if="error" class="tar-upload-error">{{ error }}</p>
-      <p class="muted">支持大文件和断点续传；中断或刷新后重新选择同一文件可继续。上传完成后请保存修改。</p>
     </div>
   </div>
 </template>

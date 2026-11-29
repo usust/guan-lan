@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { difficulties, difficultyLevels, loadDifficulties } from '../stores/difficulties'
+import { difficultyOptionsFor, difficultyLabel, difficulties, difficultyLevels, loadDifficulties } from '../stores/difficulties'
 import KnowledgePointSelect from '../components/KnowledgePointSelect.vue'
 import type { KnowledgePoint } from '../knowledgePoints'
 import { questionTypeTree, typeDescendants, type QuestionTypeEntry } from '../questionTypes'
@@ -17,9 +17,11 @@ import { startupStage, startupStages } from '../startupProgress'
 import { VerificationConnectionError } from '../runtimeVerification'
 import { verificationChecklist, updateChecklist, finishChecklist, type CheckItem } from '../verificationChecklist'
 import ContainerServiceEditor from '../components/ContainerServiceEditor.vue'
+import SolveStatistics from '../components/SolveStatistics.vue'
 import SubtaskEditor from '../components/SubtaskEditor.vue'
 import SolutionDocument from '../components/SolutionDocument.vue'
 import AttachmentList from '../components/AttachmentList.vue'
+import QuestionMarkdown from '../components/QuestionMarkdown.vue'
 import type { Attachment, Challenge, ChallengeSet, Ranking, Submission, RuntimeInstance, EnvironmentManifest, Subtask } from '../types'
 
 const props = defineProps<{ questionId?: string; embedded?: boolean }>()
@@ -121,7 +123,7 @@ function navigateQuestion(step: number) {
   if (entry) selectQuestion(entry.key)
 }
 function locateSubtask(index: number) {
-  questionDetail.value?.querySelectorAll<HTMLElement>('.subtask-box')[index]?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  questionDetail.value?.querySelectorAll<HTMLElement>('.subtask-box')[index]?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' })
 }
 
 const libraryEditing = computed(() => editing.value && library.value)
@@ -158,31 +160,40 @@ async function load() {
     if (!admin.value) await syncRuntimeInstances()
   } catch (e) { error.value = errorMessage(e) } finally { loading.value = false }
 }
-async function refresh() {
-  if (attachmentUploading.value) return
-  if (dirty.value || tarStatus.value === 'paused' || tarStatus.value === 'error') {
-    try { await ElMessageBox.confirm('刷新将丢弃尚未保存的修改。上传分片将保留，重新选择同一文件可继续。', '刷新内容', { type: 'warning' }) } catch { return }
-  }
-  await load()
-}
 const saveProgress = ref<number | null>(null)
 async function save() {
   if (!set.value || busy.value || attachmentUploading.value) return
   busy.value = true
   saveProgress.value = 0
-  try { if (library.value) set.value.title = set.value.questions[0]?.title || set.value.title; accept((await (editing.value ? api.saveSet(set.value, (loaded, total) => { saveProgress.value = Math.min(100, Math.floor(loaded / total * 100)) }) : api.saveCompetitionInfo(set.value))).set); ElMessage.success('内容已保存'); emit('saved'); if (library.value && route.params.id === 'new') await router.replace(`/admin/questions/${set.value.id}`) } catch (e) { ElMessage.error(errorMessage(e)) } finally { busy.value = false; saveProgress.value = null }
+  const creating = library.value && !set.value.id
+  try {
+    if (library.value) set.value.title = set.value.questions[0]?.title || set.value.title
+    const result = editing.value
+      ? await api.saveSet(set.value, (loaded, total) => { saveProgress.value = Math.min(100, Math.floor(loaded / total * 100)) })
+      : await api.saveCompetitionInfo(set.value)
+    accept(result.set)
+    ElMessage.success(creating ? '赛题实例已创建' : '内容已保存')
+    emit('saved')
+  } catch (e) {
+    ElMessage.error(errorMessage(e))
+    return
+  } finally {
+    busy.value = false
+    saveProgress.value = null
+  }
+  if (creating) await router.replace(`/admin/questions/${set.value.id}`)
 }
 async function transition(status: 'PUBLISHED' | 'CLOSED') {
   if (!set.value || busy.value || attachmentUploading.value) return
   if (dirty.value) { ElMessage.warning('请先保存修改，再进行发布。'); return }
   if (status === 'PUBLISHED' && pendingRuntime.value.length) { ElMessage.warning('请先对所有容器题执行运行验收。'); return }
-  try { await ElMessageBox.confirm(status === 'PUBLISHED' ? '发布后将固定题目、分值和 Flag，所有选手均可查看并在开放时间内提交。' : '下架后其他用户无法查看或提交，已有成绩保留。', status === 'PUBLISHED' ? '发布竞赛' : '下架竞赛', { type: 'warning' }) } catch { return }
+  try { await ElMessageBox.confirm(status === 'PUBLISHED' ? '发布后将固定题目和分值，题库的 Flag 更新会同步到竞赛。选手可在开放时间内提交。' : '下架后其他用户无法查看或提交，已有成绩保留。', status === 'PUBLISHED' ? '发布竞赛' : '下架竞赛', { type: 'warning' }) } catch { return }
   busy.value = true
   try { accept((await api.setStatus(set.value.id, status, set.value.version)).set); ElMessage.success('状态已更新') } catch (e) { ElMessage.error(errorMessage(e)) } finally { busy.value = false }
 }
 async function remove() {
   if (!set.value || busy.value || attachmentUploading.value) return
-  try { await ElMessageBox.confirm(library.value ? '删除该题目及其小题和环境包？已加入竞赛的副本不受影响。' : '删除该草稿及其全部题目和环境包？', library.value ? '删除题目' : '删除竞赛', { type: 'warning' }) } catch { return }
+  try { await ElMessageBox.confirm(library.value ? '删除该题目及其小题和环境包？已有竞赛引用时，请先移除竞赛中的选题。' : '删除该竞赛草稿及其选题记录？', library.value ? '删除题目' : '删除竞赛', { type: 'warning' }) } catch { return }
   busy.value = true
   try { await api.deleteSet(set.value.id, set.value.version); original.value = copyEditorValue(set.value); if (props.embedded) emit('deleted'); else await router.push(library.value ? '/admin/questions' : '/admin/sets') } catch (e) { ElMessage.error(errorMessage(e)) } finally { busy.value = false }
 }
@@ -190,6 +201,7 @@ async function remove() {
 const pickerOpen = ref(false)
 const candidates = ref<{ question: Challenge; competition: string }[]>([])
 const selected = ref<string[]>([])
+const selectedSources = computed(() => new Set(set.value?.questions.map(q => q.source_id).filter(Boolean)))
 const pickerLoading = ref(false)
 const pickerError = ref('')
 async function chooseQuestions() {
@@ -204,13 +216,16 @@ async function chooseQuestions() {
 }
 function importQuestions() {
   if (!set.value) return
-  const chosen = candidates.value.filter(item => selected.value.includes(item.question.id))
+  const chosen = candidates.value.filter(item => selected.value.includes(item.question.id) && !selectedSources.value.has(item.question.id))
   if (set.value.questions.length + chosen.length > 50) { ElMessage.warning('每场竞赛最多 50 道题目'); return }
   for (const item of chosen) {
-    const q: Challenge = copyEditorValue(item.question)
-    q.source_id = q.id; q.id = ''; q.runtime_ready = false
-    q.subtasks.forEach(t => { t.id = ''; t.flag = ''; t.solved = false; t.attempts = 0 })
-    set.value.questions.push(q)
+    const { id, title, category, difficulty, environment, package_validated, subtasks } = item.question
+    set.value.questions.push({
+      id: '', source_id: id, title, description: '', category, difficulty, environment, package_validated,
+      subtasks: subtasks.map(({ id, title, points }) => ({
+        id, title, points, content: '', service_key: '', flag_configured: false, solved: false, attempts: 0,
+      })),
+    })
   }
   pickerOpen.value = false
   ElMessage.success('题目已加入，请保存修改；容器题需重新运行验收')
@@ -240,7 +255,7 @@ function move(index: number, step: number) {
   ;[items[index], items[target]] = [items[target]!, items[index]!]
 }
 async function removeQuestion(index: number) {
-  try { await ElMessageBox.confirm('移除此题及其全部小题？保存后生效。', '移除题目', { type: 'warning' }); set.value?.questions.splice(index, 1) } catch { /* canceled */ }
+  try { await ElMessageBox.confirm('从本场竞赛移除此题？保存后生效。', '移除题目', { type: 'warning' }); set.value?.questions.splice(index, 1) } catch { /* canceled */ }
 }
 const tarProgress = ref<UploadProgress | null>(null)
 const tarStatus = ref<'uploading' | 'paused' | 'error' | 'done'>('done')
@@ -426,25 +441,24 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
 <template>
   <section v-loading="loading" :aria-busy="loading" class="set-detail">
     <nav v-if="!embedded" class="detail-navigation" aria-label="返回导航">
-      <router-link :to="library ? '/admin/questions' : admin ? '/admin/sets' : '/player'" class="detail-back"><span class="detail-back-arrow" aria-hidden="true">←</span>返回{{ library ? '题目管理' : '竞赛列表' }}</router-link>
+      <router-link :to="library ? '/admin/questions' : admin ? '/admin/sets' : '/player'" class="detail-back"><span class="detail-back-arrow" aria-hidden="true">←</span>返回{{ library ? '赛题实例' : '竞赛列表' }}</router-link>
+      <template v-if="set?.title"><span aria-hidden="true">/</span><span aria-current="page">{{ set.title }}</span></template>
     </nav>
-    <div class="page-heading">
-      <div class="detail-heading-main">
-        <div class="detail-title-row"><h1>{{ set?.title || '竞赛详情' }}</h1><span v-if="set" class="detail-status" :class="{ 'is-live': accepting }">{{ windowLabel }}</span></div>
-        <div v-if="set" class="detail-metrics"><span><strong>{{ total }}</strong>总分</span><span v-if="!library"><strong>{{ set.questions.length }}</strong>道题目</span><span v-if="!admin"><strong>{{ solved }}</strong>已解小题</span><span v-if="dirty">有未保存修改</span></div>
+    <div v-if="set" class="page-heading">
+      <div class="detail-metrics">
+        <span class="detail-status" :class="{ 'is-live': accepting }">{{ windowLabel }}</span>
+        <span><strong>{{ total }}</strong>总分</span><span v-if="!library"><strong>{{ set.questions.length }}</strong>道题目</span><span v-if="!admin"><strong>{{ solved }}</strong>已解小题</span><span v-if="dirty">有未保存修改</span>
       </div>
-      <div class="button-row wrapping">
-        <el-button :disabled="busy || attachmentUploading" @click="refresh">刷新</el-button>
-        <el-button v-if="admin && !library && !editing" type="primary" :disabled="busy || attachmentUploading" @click="save">保存修改</el-button>
-        <template v-if="editing"><el-button type="primary" :disabled="busy || attachmentUploading" @click="save">保存修改</el-button><el-button v-if="set?.status === 'DRAFT'" type="danger" plain :disabled="busy || attachmentUploading" @click="remove">{{ library ? '删除题目' : '删除草稿' }}</el-button></template>
-        <el-button v-if="admin && !library && set?.status !== 'PUBLISHED'" type="primary" :disabled="busy || attachmentUploading || dirty || pendingRuntime.length > 0" @click="transition('PUBLISHED')">发布</el-button>
-        <el-button v-if="admin && !library && set?.status === 'PUBLISHED'" type="warning" :disabled="busy || attachmentUploading || dirty" @click="transition('CLOSED')">下架</el-button>
+      <div v-if="admin && (!library || editing)" class="button-row wrapping">
+        <el-button v-if="!library && !editing" type="primary" :disabled="busy || attachmentUploading" @click="save">保存修改</el-button>
+        <template v-if="editing"><el-button type="primary" :disabled="busy || attachmentUploading" @click="save">{{ library && !set.id ? '创建题目' : '保存修改' }}</el-button><el-button v-if="set.id && set.status === 'DRAFT'" type="danger" plain :disabled="busy || attachmentUploading" @click="remove">{{ library ? '删除题目' : '删除草稿' }}</el-button></template>
+        <el-button v-if="!library && set.status !== 'PUBLISHED'" type="primary" :disabled="busy || attachmentUploading || dirty || pendingRuntime.length > 0" @click="transition('PUBLISHED')">发布</el-button>
+        <el-button v-if="!library && set.status === 'PUBLISHED'" type="warning" :disabled="busy || attachmentUploading || dirty" @click="transition('CLOSED')">下架</el-button>
       </div>
     </div>
     <div v-if="saveProgress !== null" class="tar-upload-progress" role="status" aria-live="polite">
       <strong>{{ saveProgress === 100 ? '数据已发送，正在保存…' : '正在上传附件和题目内容…' }}</strong>
       <el-progress :percentage="saveProgress" />
-      <p class="muted">保存完成前请勿关闭页面；失败后可保留当前内容并重试。</p>
     </div>
     <SubtaskEditor v-if="subtaskEditor" :question="subtaskEditor.question" :task="subtaskEditor.task" :creating="subtaskEditor.index < 0" :busy="busy" @apply="applySubtask" @close="subtaskEditor = null" @download="downloadAttachment" />
     <ContainerServiceEditor v-if="serviceEditor?.question.environment" :environment="serviceEditor.question.environment" :service-index="serviceEditor.index" @apply="applyServiceEdit" @close="serviceEditor = null" />
@@ -453,18 +467,17 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
     <template v-if="set">
 
       <el-dialog v-model="pickerOpen" title="选择题目" width="720px" class="user-dialog">
-        <p class="muted">从题目管理复制题目、分值、Flag 和环境配置，保存后独立管理。</p>
         <el-alert v-if="pickerError" :title="pickerError" type="error" :closable="false" />
         <div class="taxonomy-filters form-alert"><el-input v-model="pickerSearch" clearable placeholder="搜索题目或知识点" aria-label="搜索题库" /><el-tree-select v-model="pickerCategory" :data="taxonomyTree" node-key="name" :props="{ label: 'name', value: 'name' }" check-strictly clearable filterable placeholder="全部题型（含下级）" /><el-tree-select v-model="pickerTag" :data="knowledgeTree" node-key="name" :props="{ label: 'name', value: 'name' }" check-strictly clearable filterable placeholder="全部知识点（含下级）" /></div>
-        <div v-loading="pickerLoading"><el-checkbox-group v-model="selected"><div v-for="item in filteredCandidates" :key="item.question.id" class="question-choice"><el-checkbox :value="item.question.id">{{ item.question.title }}</el-checkbox><p class="muted">{{ item.competition }} · {{ item.question.category }} · {{ item.question.subtasks.length }} 个小题</p><div class="taxonomy-tags"><el-tag v-for="tag in item.question.tags" :key="tag" size="small" type="info">{{ tag }}</el-tag></div></div></el-checkbox-group><el-empty v-if="!pickerLoading && !filteredCandidates.length && !pickerError" :description="candidates.length ? '没有匹配的题目，请调整筛选条件' : '题库暂无题目，请先前往题目管理创建'" /></div>
+        <div v-loading="pickerLoading"><el-checkbox-group v-model="selected"><div v-for="item in filteredCandidates" :key="item.question.id" class="question-choice"><el-checkbox :value="item.question.id" :disabled="selectedSources.has(item.question.id)">{{ item.question.title }}<span v-if="selectedSources.has(item.question.id)" class="muted"> · 已加入</span></el-checkbox><p class="muted">{{ item.competition }} · {{ item.question.category }} · {{ item.question.subtasks.length }} 个小题</p><div class="taxonomy-tags"><el-tag v-for="tag in item.question.tags" :key="tag" size="small" type="info">{{ tag }}</el-tag></div></div></el-checkbox-group><el-empty v-if="!pickerLoading && !filteredCandidates.length && !pickerError" :description="candidates.length ? '没有匹配的题目，请调整筛选条件' : '题库暂无题目，请先前往赛题实例创建'" /></div>
         <template #footer><el-button @click="pickerOpen = false">取消</el-button><el-button type="primary" :disabled="pickerLoading || !selected.length" @click="importQuestions">加入 {{ selected.length }} 道题目</el-button></template>
       </el-dialog>
-      <el-tabs v-if="libraryEditing" v-model="editorTab" class="question-editor-tabs">
+      <el-tabs v-if="libraryEditing" v-model="editorTab" class="question-editor-tabs segmented-tabs">
         <el-tab-pane label="基础信息" name="basic" />
         <el-tab-pane label="题目信息" name="details" />
         <el-tab-pane label="解题文档" name="solution" />
       </el-tabs>
-      <el-tabs v-model="activeTab" class="detail-tabs" :class="{ 'question-editor-content': libraryEditing }" @tab-change="loadResults">
+      <el-tabs v-model="activeTab" class="detail-tabs segmented-tabs" :class="{ 'question-editor-content': libraryEditing }" @tab-change="loadResults">
         <el-tab-pane v-if="!library" label="竞赛信息" name="competition">
       <el-card v-if="admin && !library" shadow="never" class="form-alert">
         <el-form label-position="top" :disabled="busy">
@@ -486,7 +499,7 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
       </div>
         </el-tab-pane>
         <el-tab-pane :label="!library && admin ? '选择题目' : '题目信息'" name="questions">
-      <div v-if="editing && !library" class="button-row wrapping section-gap"><el-button type="primary" :disabled="busy" @click="chooseQuestions">从题库选择题目</el-button><el-button @click="router.push('/admin/questions')">管理题库</el-button><span class="muted">已选 {{ set.questions.length }} / 50 题</span></div>
+      <div v-if="editing && !library" class="button-row wrapping section-gap"><el-button type="primary" :disabled="busy" @click="chooseQuestions">从题库选择题目</el-button><el-button @click="router.push('/admin/questions')">赛题实例</el-button><span class="muted">已选 {{ set.questions.length }} / 50 题</span></div>
           <el-table v-if="!library && admin" :data="set.questions" empty-text="暂无题目" class="section-gap">
             <el-table-column type="index" label="序号" width="70" />
             <el-table-column prop="title" label="题目名称" min-width="180" />
@@ -494,7 +507,7 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
             <el-table-column label="小题" width="80"><template #default="scope">{{ scope.row.subtasks.length }}</template></el-table-column>
             <el-table-column label="分值" width="100"><template #default="scope">{{ scope.row.subtasks.reduce((sum: number, t: Subtask) => sum + t.points, 0) }}</template></el-table-column>
             <el-table-column label="环境" min-width="160"><template #default="scope">{{ !scope.row.environment ? '无' : scope.row.runtime_ready ? '验收通过' : '待验收' }}</template></el-table-column>
-            <el-table-column v-if="editing" label="操作" width="280"><template #default="scope"><div class="subtask-row-actions"><el-button text :disabled="busy || scope.$index === 0" @click="move(scope.$index, -1)">上移</el-button><el-button text :disabled="busy || scope.$index === set.questions.length - 1" @click="move(scope.$index, 1)">下移</el-button><el-button v-if="scope.row.environment" text type="primary" :disabled="busy || !scope.row.package_validated" @click="verifyRuntime(scope.row)">验收</el-button><el-button text type="danger" :disabled="busy" @click="removeQuestion(scope.$index)">移除</el-button></div></template></el-table-column>
+            <el-table-column v-if="editing || pendingRuntime.some(q => q.source_id)" label="操作" width="280"><template #default="scope"><div class="subtask-row-actions"><el-button v-if="editing" text :disabled="busy || scope.$index === 0" @click="move(scope.$index, -1)">上移</el-button><el-button v-if="editing" text :disabled="busy || scope.$index === set.questions.length - 1" @click="move(scope.$index, 1)">下移</el-button><el-button v-if="scope.row.environment && (editing || (scope.row.source_id && !scope.row.runtime_ready))" text type="primary" :disabled="busy || !scope.row.package_validated || (!editing && dirty)" @click="verifyRuntime(scope.row)">验收</el-button><el-button v-if="editing" text type="danger" :disabled="busy" @click="removeQuestion(scope.$index)">移除</el-button></div></template></el-table-column>
           </el-table>
           <div v-if="!library && admin && verification" class="verification-progress" role="status"><strong>{{ { running: '正在验收', success: '验收通过', error: '验收失败' }[verification.state] }}</strong><ol><li v-for="(message, i) in verification.messages" :key="i">{{ message.time }} {{ message.text }}</li></ol></div>
           <template v-if="library || !admin">
@@ -519,16 +532,16 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
           <div ref="questionDetail" class="question-detail" :class="{ 'participant-detail': !admin }">
           <div v-if="!admin && currentQuestion" class="question-detail-toolbar"><span>第 {{ currentQuestion.number }} 道大题 · 已解出 {{ currentQuestion.solved }}/{{ currentQuestion.question.subtasks.length }} 小题</span><div><el-button size="small" :disabled="currentQuestionIndex <= 0" @click="navigateQuestion(-1)">上一大题</el-button><el-button size="small" :disabled="currentQuestionIndex < 0 || currentQuestionIndex >= filteredQuestions.length - 1" @click="navigateQuestion(1)">下一大题</el-button></div></div>
           <el-card v-for="(q, index) in displayedQuestions" :key="q.id || `new-${index}`" shadow="never" class="question-card">
-            <template v-if="!libraryEditing" #header><div class="card-heading"><h2>{{ q.title }}</h2><div v-if="editing && !library" class="button-row"><el-button :disabled="busy || index === 0" size="small" @click="move(index, -1)">上移</el-button><el-button :disabled="busy || index === set.questions.length - 1" size="small" @click="move(index, 1)">下移</el-button><el-button type="danger" plain size="small" :disabled="busy" @click="removeQuestion(index)">移除</el-button></div><el-tag v-else>{{ q.category }} · {{ difficulties[q.difficulty] }}</el-tag></div></template>
+            <template v-if="!libraryEditing" #header><div class="card-heading"><h2>{{ q.title }}</h2><div v-if="editing && !library" class="button-row"><el-button :disabled="busy || index === 0" size="small" @click="move(index, -1)">上移</el-button><el-button :disabled="busy || index === set.questions.length - 1" size="small" @click="move(index, 1)">下移</el-button><el-button type="danger" plain size="small" :disabled="busy" @click="removeQuestion(index)">移除</el-button></div><el-tag v-else>{{ q.category }} · {{ difficultyLabel(q.difficulty) }}</el-tag></div></template>
             <div v-if="!libraryEditing && q.tags?.length" class="taxonomy-tags section-gap"><el-tag v-for="tag in q.tags" :key="tag" size="small" type="info">{{ tag }}</el-tag></div>
             <div :class="{ 'question-editor-layout': libraryEditing }">
             <div class="question-editor-main">
             <SolutionDocument v-if="admin && (!libraryEditing || editorTab === 'solution')" v-model="q.solution_document" :editable="editing" :disabled="busy" />
             <el-form v-if="editing && (!libraryEditing || editorTab === 'basic')" label-position="top" :disabled="busy">
               <el-form-item label="题目名称"><el-input v-model="q.title" maxlength="100" /></el-form-item>
-              <div class="two-columns"><el-form-item label="题型"><el-tree-select v-model="q.category" :data="taxonomyTree" node-key="name" :props="{ label: 'name', value: 'name' }" check-strictly filterable placeholder="请选择题型" /></el-form-item><el-form-item label="难度"><el-select v-model="q.difficulty"><el-option v-for="level in difficultyLevels" :key="level" :label="difficulties[level]" :value="level" /></el-select></el-form-item></div>
-              <el-form-item label="知识点"><KnowledgePointSelect v-model="q.tags" :points="knowledgePoints" :types="taxonomyTypes" :category="q.category" /></el-form-item>
-              <el-form-item label="题目描述"><el-input v-model="q.description" type="textarea" :rows="3" maxlength="10000" /></el-form-item>
+              <div class="two-columns"><el-form-item label="题型"><el-tree-select v-model="q.category" :data="taxonomyTree" node-key="name" :props="{ label: 'name', value: 'name' }" check-strictly filterable placeholder="请选择题型" /></el-form-item><el-form-item label="难度"><el-select v-model="q.difficulty"><el-option v-for="level in difficultyOptionsFor(q.difficulty)" :disabled="!difficultyLevels.includes(level)" :key="level" :label="difficultyLabel(level)" :value="level" /></el-select></el-form-item></div>
+              <el-form-item label="知识点"><KnowledgePointSelect v-model="q.tags" :points="knowledgePoints" /></el-form-item>
+              <el-form-item label="题目描述"><el-input v-model="q.description" type="textarea" :rows="3" maxlength="10000" placeholder="支持 Markdown" /></el-form-item>
               <template v-if="libraryEditing">
                 <el-form-item label="附件">
                   <AttachmentList :attachments="q.attachments" removable :disabled="busy" @download="downloadAttachment" @remove="q.attachments?.splice($event, 1)">
@@ -553,7 +566,6 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
                     <el-progress :percentage="tarPercent" :status="tarStatus === 'error' ? 'exception' : undefined" />
                     <p>{{ formatUploadBytes(tarProgress.loaded) }} / {{ formatUploadBytes(tarProgress.total) }}<template v-if="tarStatus === 'uploading' && tarProgress.phase === 'uploading'"> · {{ formatUploadBytes(tarProgress.speed) }}/s · 预计剩余 {{ formatUploadTime(tarProgress.remaining) }}</template></p>
                     <p v-if="tarError" class="tar-upload-error">{{ tarError }}</p>
-                    <p class="muted">支持断点续传；刷新或网络中断后，重新选择同一文件即可继续。</p>
                   </div>
                     <template v-if="q.environment">
                       <div class="container-services-scroll">
@@ -582,7 +594,7 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
             </el-form>
             <section v-else-if="!editing" class="question-overview" aria-label="大题信息">
               <nav v-if="!admin && q.subtasks.length" class="subtask-shortcuts" aria-label="本题小题定位"><span>本题小题</span><button v-for="(task, taskIndex) in q.subtasks" :key="task.id || taskIndex" type="button" :class="{ solved: task.solved }" @click="locateSubtask(taskIndex)">{{ taskIndex + 1 }}. {{ task.title }}<span v-if="task.solved"> ✓</span></button></nav>
-              <p v-if="q.description" class="description-text">{{ q.description }}</p>
+              <QuestionMarkdown v-if="q.description" :source="q.description" />
               <AttachmentList v-if="q.attachments?.length" :attachments="q.attachments" @download="downloadAttachment" />
             </section>
             <div v-if="editing && (!libraryEditing || editorTab === 'details')">
@@ -590,6 +602,7 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
               <el-table :data="q.subtasks" empty-text="暂无题目，请点击添加题目" class="section-gap">
                 <el-table-column type="index" label="序号" width="70" />
                 <el-table-column prop="title" label="题目名称" min-width="160" />
+                <el-table-column label="难度" min-width="100"><template #default="{ row }">{{ difficultyLabel(row.difficulty || q.difficulty) }}</template></el-table-column>
                 <el-table-column prop="points" label="分值" width="90" />
                 <el-table-column label="附件" width="90"><template #default="scope">{{ scope.row.attachments?.length || 0 }} 个</template></el-table-column>
                 <el-table-column label="Docker" min-width="150"><template #default="scope">{{ scope.row.service_keys?.join('、') || '未绑定' }}</template></el-table-column>
@@ -597,12 +610,27 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
               </el-table>
             </div>
             <template v-if="!editing"><div v-for="(t, ti) in q.subtasks" :key="t.id || `new-${ti}`" class="subtask-box" v-show="!libraryEditing || editorTab === 'details'">
-              <div class="card-heading"><h3>{{ t.title }}</h3><el-tag :type="t.solved ? 'success' : 'info'">{{ t.solved ? '已解出' : `${t.points} 分` }}</el-tag><el-button v-if="editing" type="danger" text :disabled="busy" @click="removeSubtask(q, ti)">移除小题</el-button></div>
-              <div><p class="description-text">{{ t.content }}</p><AttachmentList v-if="t.attachments?.length" :attachments="t.attachments" @download="downloadAttachment" /><p v-if="admin && t.service_keys?.length" class="muted">绑定 Docker：{{ t.service_keys.join('、') }}</p><div v-if="!admin" class="flag-row"><el-input v-model="flags[t.id]" :aria-label="`${t.title} 的答案`" placeholder="提交答案" :maxlength="512" :disabled="busy || !accepting || t.solved" @keyup.enter="submit(t.id)" /><el-button type="primary" :disabled="busy || !accepting || t.solved || !flags[t.id]" @click="submit(t.id)">{{ t.solved ? '已解出' : '提交' }}</el-button></div>            <div v-if="!admin && q.has_environment && t.service_keys?.length" class="subtask-environment">
+              <div class="card-heading"><h3>{{ t.title }}</h3><div class="button-row"><el-tag type="info">{{ difficultyLabel(t.difficulty || q.difficulty) }}</el-tag><el-tag :type="t.solved ? 'success' : 'info'">{{ t.solved ? '已解出' : `${t.points} 分` }}</el-tag></div></div>
+              <div>
+                <QuestionMarkdown v-if="t.content" :source="t.content" />
+                <AttachmentList v-if="t.attachments?.length" :attachments="t.attachments" @download="downloadAttachment" />
+                <p v-if="admin && t.service_keys?.length" class="muted">绑定 Docker：{{ t.service_keys.join('、') }}</p>
+                <div v-if="!admin" class="flag-row">
+                  <el-input v-model="flags[t.id]" :aria-label="`${t.title} 的答案`" placeholder="提交答案" :maxlength="512" :disabled="busy || !accepting || t.solved" @keyup.enter="submit(t.id)" />
+                  <el-button type="primary" :disabled="busy || !accepting || t.solved || !flags[t.id]" @click="submit(t.id)">{{ t.solved ? '已解出' : '提交' }}</el-button>
+                </div>
+            <div v-if="!admin && q.has_environment && t.service_keys?.length" class="subtask-environment">
               <div v-if="runtimeRunning(t.id)" class="subtask-environment-timer" role="timer" :aria-label="`环境剩余时间 ${runtimeTime(t.id)}`">
                 <div class="subtask-environment-summary">
                   <span>剩余 {{ runtimeTime(t.id) }}</span>
-                  <code v-for="endpoint in (instances[t.id]?.endpoints || []).filter(endpoint => t.service_keys?.includes(endpoint.service))" :key="`${endpoint.service}-${endpoint.port}-${endpoint.protocol}`">{{ endpoint.address }}</code>
+                  <div
+                    v-for="endpoint in (instances[t.id]?.endpoints || []).filter(endpoint => t.service_keys?.includes(endpoint.service))"
+                    :key="`${endpoint.service}-${endpoint.port}-${endpoint.protocol}`"
+                    class="runtime-endpoint"
+                  >
+                    <code>{{ endpoint.address }}</code>
+                    <span class="runtime-endpoint-label">容器内 {{ endpoint.port }}/{{ endpoint.protocol.toUpperCase() }}</span>
+                  </div>
                 </div>
                 <el-progress :percentage="runtimePercent(t.id)" :show-text="false" :stroke-width="4" :color="runtimeRemaining(t.id) <= 300000 ? '#e6a23c' : '#226953'" />
               </div>
@@ -619,7 +647,7 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
                 </div>
               </div>
             </div>
-</div>
+              </div>
             </div>
             </template>
             <div v-if="admin && !libraryEditing" class="question-inline-settings">
@@ -627,7 +655,6 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
               <h3>多容器环境</h3>
               <div class="editor-detail-content">
               <el-tag :type="q.runtime_ready ? 'success' : 'info'">{{ q.runtime_ready ? '运行验收通过' : q.package_validated ? '包校验通过 · 待运行验收' : q.environment ? '配置已保存 · 请上传环境包' : '未配置' }}</el-tag>
-              <p class="muted">运行验收将导入镜像，在独立网络试运行并检查健康状态和安全策略，完成后清理测试容器。公开端口直接映射至宿主机所有 IPv4 网卡，不创建网关；外网访问需配置公网地址和防火墙，知道地址即可连接。</p>
               <template v-if="q.environment"><p>版本 {{ q.environment.version }} · {{ q.environment.architecture }} · {{ q.environment.services.length }} 个服务</p><div v-for="service in q.environment.services" :key="service.key" class="service-row"><strong>{{ service.name || service.key }}</strong><span>CPU：{{ service.resource_limits_enabled && service.cpu ? `${service.cpu} 核` : '不限' }} · 内存：{{ service.resource_limits_enabled && service.memory_mb ? memoryGB(service.memory_mb) : '不限' }} · 进程数：{{ service.resource_limits_enabled && service.pids_limit ? service.pids_limit : '不限' }}</span><span>{{ service.ports?.map(p => `${p.port}/${p.protocol}${p.public ? '（入口）' : '（内部）'}`).join('、') || '无端口' }}</span><span v-if="service.depends_on?.length">依赖：{{ service.depends_on.join('、') }}</span></div></template>
               <div v-if="editing" class="button-row wrapping section-gap"><label class="upload-label" :class="{ disabled: busy }">上传 TAR / TAR.GZ 包<input type="file" :disabled="busy" @change="upload($event, q)" /></label><el-button v-if="q.environment" :disabled="busy" @click="clearEnvironment(q)">移除环境配置</el-button></div>
 <div v-if="tarTarget === q && tarProgress" class="tar-upload-progress" role="status" aria-live="polite">
@@ -636,7 +663,6 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
                     <el-progress :percentage="tarPercent" :status="tarStatus === 'error' ? 'exception' : undefined" />
                     <p>{{ formatUploadBytes(tarProgress.loaded) }} / {{ formatUploadBytes(tarProgress.total) }}<template v-if="tarStatus === 'uploading' && tarProgress.phase === 'uploading'"> · {{ formatUploadBytes(tarProgress.speed) }}/s · 预计剩余 {{ formatUploadTime(tarProgress.remaining) }}</template></p>
                     <p v-if="tarError" class="tar-upload-error">{{ tarError }}</p>
-                    <p class="muted">支持断点续传；刷新或网络中断后，重新选择同一文件即可继续。</p>
                   </div>
               <el-button v-if="editing && q.environment" class="section-gap" type="primary" :disabled="busy || !q.package_validated" :loading="runtimeBusy === q.id" @click="verifyRuntime(q)">运行验收</el-button>
               <div v-if="verification?.question === q.id" class="verification-progress" role="status" aria-live="polite">
@@ -644,7 +670,6 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
                 <span v-if="verification.state === 'running'" class="muted"> · 已用 {{ Math.max(0, Math.floor((now - verification.started) / 1000)) }} 秒</span>
                 <ol><li v-for="(item, index) in verification.messages" :key="index"><time>{{ item.time }}</time> {{ item.text }}</li></ol>
               </div>
-              <p v-if="editing" class="table-note muted">支持 docker save 导出的单镜像 TAR，或 manifest.yaml + images/*.tar 环境包，也支持 gzip 压缩（.tar.gz / .tgz）；不限制包大小，支持断点续传。上传后请保存修改，再运行验收。</p>
               </div>
             </div>
             </div>
@@ -676,8 +701,11 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
           </template>
 
         </el-tab-pane>
-        <el-tab-pane v-if="!library" label="排行榜" name="leaderboard"><p class="muted">按总分降序，同分按达成时间升序。显示前 500 名。</p><el-table :data="ranks" empty-text="暂无解题成绩"><el-table-column type="index" label="排名" width="80" /><el-table-column prop="display_name" label="选手" /><el-table-column prop="points" label="得分" /><el-table-column prop="solved" label="解题数" /><el-table-column label="最后解题时间"><template #default="scope">{{ new Date(scope.row.last_solve).toLocaleString() }}</template></el-table-column></el-table></el-tab-pane>
-        <el-tab-pane v-if="!admin" label="我的提交" name="history"><p class="muted">最近 100 次提交，不保存 Flag 原文。</p><el-table :data="history" empty-text="暂无提交"><el-table-column prop="title" label="小题" /><el-table-column label="结果"><template #default="scope"><el-tag :type="scope.row.correct ? 'success' : 'danger'">{{ scope.row.correct ? '正确' : '错误' }}</el-tag></template></el-table-column><el-table-column label="提交时间"><template #default="scope">{{ new Date(scope.row.created_at).toLocaleString() }}</template></el-table-column></el-table></el-tab-pane>
+        <el-tab-pane v-if="!library" label="排行榜" name="leaderboard"><el-table :data="ranks" empty-text="暂无解题成绩"><el-table-column type="index" label="排名" width="80" /><el-table-column prop="display_name" label="选手" /><el-table-column prop="points" label="得分" /><el-table-column prop="solved" label="解题数" /><el-table-column label="最后解题时间"><template #default="scope">{{ new Date(scope.row.last_solve).toLocaleString() }}</template></el-table-column></el-table></el-tab-pane>
+        <el-tab-pane v-if="admin && !library" label="解题统计" name="statistics">
+          <SolveStatistics v-if="activeTab === 'statistics' && original" :competition="original" />
+        </el-tab-pane>
+        <el-tab-pane v-if="!admin" label="我的提交" name="history"><el-table :data="history" empty-text="暂无提交"><el-table-column prop="title" label="小题" /><el-table-column label="结果"><template #default="scope"><el-tag :type="scope.row.correct ? 'success' : 'danger'">{{ scope.row.correct ? '正确' : '错误' }}</el-tag></template></el-table-column><el-table-column label="提交时间"><template #default="scope">{{ new Date(scope.row.created_at).toLocaleString() }}</template></el-table-column></el-table></el-tab-pane>
       </el-tabs>
     </template>
   </section>
@@ -687,46 +715,48 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
 .question-workspace { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 22px; align-items: start; margin-top: 18px; }
 .question-navigator { position: sticky; top: 20px; padding: 0 18px 0 0; }
 .navigator-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 8px; }
-.navigator-heading strong { font-size: 16px; color: #226953; }
-.navigator-heading span, .navigator-count { color: #748279; font-size: 12px; }
+.navigator-heading strong { font-size: 16px; color: var(--accent); }
+.navigator-heading span, .navigator-count { color: var(--muted); font-size: 12px; }
 .navigator-filters { display: flex; gap: 8px; margin-top: 10px; }
 .navigator-filters > * { flex: 1; min-width: 0; }
 .navigator-count { margin: 16px 0 8px; }
 .navigator-list { display: flex; flex-direction: column; gap: 6px; max-height: calc(100vh - 300px); min-height: 120px; overflow-y: auto; }
-.navigator-item { display: flex; gap: 10px; width: 100%; text-align: left; background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 12px 10px; cursor: pointer; color: #34463d; font: inherit; }
-.navigator-item:hover { background: #f4f7f5; }
-.navigator-item.active { background: #edf5f0; border-color: #bed8ca; }
-.navigator-item:focus-visible { outline: 2px solid #226953; outline-offset: -2px; }
-.navigator-number { color: #7d8b82; font-size: 12px; padding-top: 2px; }
+.navigator-item { display: flex; gap: 10px; width: 100%; text-align: left; background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 12px 10px; cursor: pointer; color: var(--ink); font: inherit; }
+.navigator-item:hover { background: var(--wash); }
+.navigator-item.active { background: var(--selection); border-color: var(--el-color-primary-light-7); }
+.navigator-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.navigator-number { color: var(--muted); font-size: 12px; padding-top: 2px; }
 .navigator-label { display: flex; flex-direction: column; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
 .navigator-label strong { font-size: 14px; line-height: 1.5; }
-.navigator-label small.is-complete { color: #226953; }
-.navigator-label small { color: #7c8881; font-size: 12px; }
-.navigator-meta { font-size: 12px; color: #78877d; }
-.navigator-meta b { color: #226953; margin-left: 6px; font-weight: 500; }
-.navigator-empty { text-align: center; color: #78877d; padding: 20px 0; }
+.navigator-label small.is-complete { color: var(--el-color-success); }
+.navigator-label small { color: var(--muted); font-size: 12px; }
+.navigator-meta { font-size: 12px; color: var(--muted); }
+.navigator-meta b { color: var(--accent); margin-left: 6px; font-weight: 500; }
+.navigator-empty { text-align: center; color: var(--muted); padding: 20px 0; }
 .question-detail { min-width: 0; }
 .participant-detail { max-height: calc(100dvh - 48px); overflow-y: auto; padding-right: 6px; scrollbar-gutter: stable; }
 .participant-detail .subtask-box { scroll-margin-top: 16px; }
-.subtask-shortcuts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid #e6ece8; }
-.subtask-shortcuts > span { font-size: 12px; color: #78877d; margin-right: 4px; }
-.subtask-shortcuts button { font: inherit; font-size: 12px; line-height: 1.5; color: #52685c; background: #f5f8f6; border: 1px solid #dfe6e2; padding: 5px 10px; border-radius: 6px; cursor: pointer; text-align: left; }
-.subtask-shortcuts button:hover, .subtask-shortcuts button:focus-visible { color: #226953; border-color: #80ad97; }
-.subtask-shortcuts button.solved { color: #226953; background: #edf5f0; }
+.subtask-shortcuts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
+.subtask-shortcuts > span { font-size: 12px; color: var(--muted); margin-right: 4px; }
+.subtask-shortcuts button { font: inherit; font-size: 12px; line-height: 1.5; color: var(--el-text-color-regular); background: var(--wash); border: 1px solid var(--line); padding: 5px 10px; border-radius: 6px; cursor: pointer; text-align: left; }
+.subtask-shortcuts button:hover, .subtask-shortcuts button:focus-visible { color: var(--accent); border-color: var(--el-color-primary-light-5); }
+.subtask-shortcuts button.solved { color: var(--accent); background: var(--selection); }
 
-.question-detail-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; color: #748279; font-size: 13px; }
+.question-detail-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; color: var(--muted); font-size: 13px; }
 .participant-detail > .question-card { margin-top: 0; }
 @media (max-width: 900px) { .question-workspace { grid-template-columns: 240px minmax(0, 1fr); gap: 14px; } .question-navigator { padding: 12px; } }
 @media (max-width: 640px) { .question-workspace { grid-template-columns: minmax(0, 1fr); } .question-navigator { position: static; } .participant-detail { max-height: none; overflow: visible; padding-right: 0; } .navigator-list { max-height: 230px; } .question-detail-toolbar { flex-wrap: wrap; } }
 
 .runtime-toolbar.subtask-environment-controls { align-self: stretch; align-items: center; flex-wrap: wrap; gap: 10px; }
+.runtime-endpoint { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; }
+.runtime-endpoint-label { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .runtime-startup-progress { min-width: 220px; max-width: 480px; flex: 1; margin-left: 6px; font-size: 12px; line-height: 1.5; }
 .runtime-startup-line { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
-.runtime-startup-label { color: #456456; font-weight: 500; }
-.runtime-startup-time { color: #78877e; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.runtime-startup-label { color: var(--el-text-color-regular); font-weight: 500; }
+.runtime-startup-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .runtime-startup-progress :deep(.el-progress) { margin-top: 5px; }
 .runtime-startup-progress.is-success { flex: 0 1 auto; min-width: 0; }
-.is-success .runtime-startup-label { color: #226953; }
+.is-success .runtime-startup-label { color: var(--el-color-success); }
 .is-success .runtime-startup-label::before { content: '✓'; margin-right: 5px; }
 .is-error .runtime-startup-label, .runtime-startup-error { color: var(--el-color-danger); }
 .runtime-startup-error { margin: 4px 0 0; overflow-wrap: anywhere; }

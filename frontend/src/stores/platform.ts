@@ -15,7 +15,7 @@ export interface PlatformSettings {
   runtime_public_host: string
   min_free_bytes: number
 }
-export const platform = reactive<PlatformBranding>({ name: '华山平台', description: '竞赛与训练', icon: '' })
+export const platform = reactive<PlatformBranding>({ name: '观澜', description: '观水有术，必观其澜。', icon: '' })
 export async function loadPlatform(): Promise<void> {
   Object.assign(platform, await request<PlatformBranding>('/platform'))
 }

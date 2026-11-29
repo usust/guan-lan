@@ -1,14 +1,26 @@
 package runtime
 
-import "context"
+import (
+	"context"
+	"guanlan/internal/database"
+)
 
 // Reset holds the runtime lock through data cleanup, excluding reconciliation.
 func (m *Manager) Reset(ctx context.Context, clear func() error) error {
+	return m.reset(ctx, "SELECT id FROM runtime_instances", nil, clear)
+}
+
+// ResetInstanceKind holds the runtime lock while stopping all environments in the deletion scope.
+func (m *Manager) ResetInstanceKind(ctx context.Context, kind string, clear func() error) error {
+	return m.reset(ctx, database.ResetRuntimeIDs, []any{kind}, clear)
+}
+
+func (m *Manager) reset(ctx context.Context, query string, args []any, clear func() error) error {
 	if err := m.lock(); err != nil {
 		return err
 	}
 	defer m.unlock()
-	rows, err := m.DB.QueryContext(ctx, "SELECT id FROM runtime_instances")
+	rows, err := m.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

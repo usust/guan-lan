@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/gin-gonic/gin"
-	"huashan/internal/auth"
-	"huashan/internal/environment"
+	"guanlan/internal/auth"
+	"guanlan/internal/environment"
 	"io"
 	"os"
 	"path/filepath"
@@ -36,7 +36,7 @@ func (s *Server) mergePackages(c *gin.Context) {
 	base, basePath, baseSHA, err := load(input.BaseToken)
 	if input.BaseToken == "" {
 		var raw string
-		err = s.auth.DB.QueryRowContext(c.Request.Context(), "SELECT q.environment_json,q.package_path,q.package_sha256 FROM challenges q JOIN challenge_sets s ON s.id=q.set_id WHERE q.id=? AND s.status IN ('DRAFT','CLOSED')", input.QuestionID).Scan(&raw, &basePath, &baseSHA)
+		err = s.auth.DB.QueryRowContext(c.Request.Context(), "SELECT q.environment_json,q.package_path,q.package_sha256 FROM challenges q JOIN challenge_sets s ON s.id=q.set_id WHERE q.id=? AND q.source_id IS NULL AND s.status IN ('DRAFT','CLOSED')", input.QuestionID).Scan(&raw, &basePath, &baseSHA)
 		if err == nil {
 			err = json.Unmarshal([]byte(raw), &base)
 		}

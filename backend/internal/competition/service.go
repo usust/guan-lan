@@ -1,9 +1,9 @@
 package competition
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"huashan/internal/auth"
-	"huashan/internal/environment"
+	"guanlan/internal/auth"
+	"guanlan/internal/environment"
 )
 
 var ErrConflict = errors.New("内容已变化或已发布，请刷新后重试；已发布内容不可修改")
@@ -28,15 +28,16 @@ func (e *ValidationError) Error() string        { return e.Message }
 func invalid(message string) error              { return &ValidationError{message} }
 
 type Set struct {
-	Library     bool       `json:"library"`
-	ID          string     `json:"id"`
-	Title       string     `json:"title"`
-	Description string     `json:"description"`
-	Status      string     `json:"status"`
-	StartsAt    int64      `json:"starts_at"`
-	EndsAt      int64      `json:"ends_at"`
-	Version     int        `json:"version"`
-	Questions   []Question `json:"questions"`
+	Origin      *InstanceOrigin `json:"instance_origin,omitempty"`
+	Library     bool            `json:"library"`
+	ID          string          `json:"id"`
+	Title       string          `json:"title"`
+	Description string          `json:"description"`
+	Status      string          `json:"status"`
+	StartsAt    int64           `json:"starts_at"`
+	EndsAt      int64           `json:"ends_at"`
+	Version     int             `json:"version"`
+	Questions   []Question      `json:"questions"`
 }
 type Attachment struct {
 	Name   string `json:"name"`
@@ -68,9 +69,11 @@ type Subtask struct {
 	ID             string       `json:"id"`
 	Title          string       `json:"title"`
 	Content        string       `json:"content"`
+	Difficulty     string       `json:"difficulty,omitempty"`
 	Points         int          `json:"points"`
 	ServiceKey     string       `json:"service_key"`
 	Flag           string       `json:"flag,omitempty"`
+	ClearFlag      bool         `json:"clear_flag,omitempty"`
 	FlagConfigured bool         `json:"flag_configured"`
 	Solved         bool         `json:"solved"`
 	Attempts       int          `json:"attempts"`
@@ -116,7 +119,7 @@ func (s *Service) list(ctx context.Context, admin, library bool) ([]Set, error) 
 	}
 	rows.Close()
 	if library {
-		metadata, e := s.DB.QueryContext(ctx, "SELECT c.set_id,c.id,c.title,c.category,c.difficulty,c.tags_json FROM challenges c JOIN question_library l ON l.set_id=c.set_id")
+		metadata, e := s.DB.QueryContext(ctx, "SELECT c.set_id,c.id,c.title,c.category,c.difficulty,c.tags_json,COALESCE(o.resource_id,''),COALESCE(o.resource_version,0),COALESCE(o.archive_file,'') FROM challenges c JOIN question_library l ON l.set_id=c.set_id LEFT JOIN question_instance_origins o ON o.set_id=l.set_id")
 		if e != nil {
 			return nil, e
 		}
@@ -128,7 +131,8 @@ func (s *Service) list(ctx context.Context, admin, library bool) ([]Set, error) 
 		for metadata.Next() {
 			var id, tags string
 			var q Question
-			if e = metadata.Scan(&id, &q.ID, &q.Title, &q.Category, &q.Difficulty, &tags); e != nil {
+			var origin InstanceOrigin
+			if e = metadata.Scan(&id, &q.ID, &q.Title, &q.Category, &q.Difficulty, &tags, &origin.ResourceID, &origin.Version, &origin.ArchiveFile); e != nil {
 				return nil, e
 			}
 			if e = json.Unmarshal([]byte(tags), &q.Tags); e != nil {
@@ -136,6 +140,9 @@ func (s *Service) list(ctx context.Context, admin, library bool) ([]Set, error) 
 			}
 			if i, ok := byID[id]; ok {
 				items[i].Questions = append(items[i].Questions, q)
+				if origin.ResourceID != "" {
+					items[i].Origin = &origin
+				}
 			}
 		}
 		if e = metadata.Err(); e != nil {
@@ -146,9 +153,6 @@ func (s *Service) list(ctx context.Context, admin, library bool) ([]Set, error) 
 }
 func (s *Service) Get(ctx context.Context, id, user string, admin bool) (Set, error) {
 	var x Set
-	if err := s.syncBindings(ctx); err != nil {
-		return x, err
-	}
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return x, err
@@ -165,14 +169,14 @@ func (s *Service) Get(ctx context.Context, id, user string, admin bool) (Set, er
 		return Set{}, sql.ErrNoRows
 	}
 	x.Questions = []Question{}
-	rows, err := tx.QueryContext(ctx, "SELECT id,title,description,category,difficulty,environment_json,package_sha256,attachments_json,solution_document_json,tags_json FROM challenges WHERE set_id=? ORDER BY position,id", id)
+	rows, err := tx.QueryContext(ctx, "SELECT id,COALESCE(source_id,''),title,description,category,difficulty,environment_json,package_sha256,attachments_json,solution_document_json,tags_json FROM resolved_questions WHERE set_id=? ORDER BY position,id", id)
 	if err != nil {
 		return x, err
 	}
 	for rows.Next() {
 		var q Question
 		var env, attachments, solution, tags string
-		if err = rows.Scan(&q.ID, &q.Title, &q.Description, &q.Category, &q.Difficulty, &env, &q.PackageSHA256, &attachments, &solution, &tags); err != nil {
+		if err = rows.Scan(&q.ID, &q.SourceID, &q.Title, &q.Description, &q.Category, &q.Difficulty, &env, &q.PackageSHA256, &attachments, &solution, &tags); err != nil {
 			rows.Close()
 			return x, err
 		}
@@ -210,20 +214,20 @@ func (s *Service) Get(ctx context.Context, id, user string, admin bool) (Set, er
 		q := &x.Questions[i]
 		q.Subtasks = []Subtask{}
 		q.HasEnvironment = q.Environment != nil
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runtime_verifications v JOIN challenges q ON q.id=v.challenge_id WHERE q.id=? AND v.package_sha256=q.package_sha256 AND v.environment_json=q.environment_json)`, q.ID).Scan(&q.RuntimeReady); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runtime_verifications v JOIN resolved_questions q ON q.id=v.challenge_id WHERE q.id=? AND v.package_sha256=q.package_sha256 AND v.environment_json=q.environment_json)`, q.ID).Scan(&q.RuntimeReady); err != nil {
 			return x, err
 		}
-		rows, err = tx.QueryContext(ctx, `SELECT t.id,t.title,t.content,t.points,'',COALESCE(r.attachments_json,'[]'),COALESCE(r.service_keys_json,'[]'),t.flag_hash!='',
-   EXISTS(SELECT 1 FROM solves so WHERE so.subtask_id=t.id AND so.user_id=?),
-   (SELECT count(*) FROM submissions su WHERE su.subtask_id=t.id AND su.user_id=?)
-   FROM subtasks t LEFT JOIN subtask_resources r ON r.subtask_id=t.id WHERE challenge_id=? ORDER BY position,id`, user, user, q.ID)
+		rows, err = tx.QueryContext(ctx, `SELECT t.id,t.title,t.content,t.difficulty,t.points,'',t.attachments_json,t.service_keys_json,t.flag_text!='',CASE WHEN ? THEN t.flag_text ELSE '' END,
+   EXISTS(SELECT 1 FROM solves so WHERE so.subtask_id IN (SELECT original_id FROM competition_subtask_activity WHERE current_id=t.id) AND so.user_id=?),
+   (SELECT count(*) FROM submissions su WHERE su.subtask_id IN (SELECT original_id FROM competition_subtask_activity WHERE current_id=t.id) AND su.user_id=?)
+   FROM resolved_subtasks t WHERE challenge_id=? ORDER BY position,id`, admin, user, user, q.ID)
 		if err != nil {
 			return x, err
 		}
 		for rows.Next() {
 			var t Subtask
 			var attachments, services string
-			if err = rows.Scan(&t.ID, &t.Title, &t.Content, &t.Points, &t.ServiceKey, &attachments, &services, &t.FlagConfigured, &t.Solved, &t.Attempts); err != nil {
+			if err = rows.Scan(&t.ID, &t.Title, &t.Content, &t.Difficulty, &t.Points, &t.ServiceKey, &attachments, &services, &t.FlagConfigured, &t.Flag, &t.Solved, &t.Attempts); err != nil {
 				rows.Close()
 				return x, err
 			}
@@ -245,6 +249,7 @@ func (s *Service) Get(ctx context.Context, id, user string, admin bool) (Set, er
 		}
 		// Runtime topology and image details are administrator-only.
 		if !admin {
+			q.SourceID = ""
 			q.Environment = nil
 			q.PackageSHA256 = ""
 			q.PackageValidated = false
@@ -267,6 +272,38 @@ func validAttachment(a Attachment) bool {
 	return err == nil
 }
 
+func validSolutionDocument(doc *Attachment) bool {
+	data, err := base64.StdEncoding.DecodeString(doc.Data)
+	if err != nil || len(data) > 20*1024*1024 {
+		return false
+	}
+	name := strings.ToLower(doc.Name)
+	switch {
+	case strings.HasSuffix(name, ".pdf"):
+		return bytes.HasPrefix(data, []byte("%PDF-"))
+	case strings.HasSuffix(name, ".docx"):
+		archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			return false
+		}
+		var contentTypes, document bool
+		for _, file := range archive.File {
+			if file.UncompressedSize64 == 0 {
+				continue
+			}
+			switch file.Name {
+			case "[Content_Types].xml":
+				contentTypes = true
+			case "word/document.xml":
+				document = true
+			}
+		}
+		return contentTypes && document
+	default:
+		return false
+	}
+}
+
 func validate(x *Set) error {
 	x.Title = strings.TrimSpace(x.Title)
 	if x.Title == "" || len(x.Title) > 200 || len(x.Description) > 16000 || x.StartsAt < 0 || x.EndsAt <= x.StartsAt || x.EndsAt > 253402300799000 || len(x.Questions) > 50 {
@@ -275,11 +312,21 @@ func validate(x *Set) error {
 	ids := map[string]bool{}
 	for i := range x.Questions {
 		q := &x.Questions[i]
-		if doc := q.SolutionDocument; doc != nil {
-			data, err := base64.StdEncoding.DecodeString(doc.Data)
-			if err != nil || !strings.HasSuffix(strings.ToLower(doc.Name), ".pdf") || len(data) > 20*1024*1024 || !strings.HasPrefix(string(data), "%PDF-") {
-				return invalid("解题文档须为有效的 PDF 文件，且不超过 20 MiB")
+		if q.ID == "" {
+			q.ID = auth.RandomToken()
+		}
+		if ids[q.ID] || len(q.ID) != 64 {
+			return invalid("题目或小题标识无效/重复")
+		}
+		ids[q.ID] = true
+		if q.SourceID != "" {
+			if x.Library || len(q.SourceID) != 64 {
+				return invalid("题库题目引用无效")
 			}
+			continue
+		}
+		if doc := q.SolutionDocument; doc != nil && !validSolutionDocument(doc) {
+			return invalid("解题文档须为有效的 PDF 或 DOCX 文件，且不超过 20 MiB")
 		}
 		q.Title = strings.TrimSpace(q.Title)
 		q.Category = strings.TrimSpace(q.Category)
@@ -311,13 +358,6 @@ func validate(x *Set) error {
 		if q.Difficulty == "" || len(q.Difficulty) > 64 {
 			return invalid("请选择有效的难度")
 		}
-		if q.ID == "" {
-			q.ID = auth.RandomToken()
-		}
-		if ids[q.ID] || len(q.ID) != 64 {
-			return invalid("题目或小题标识无效/重复")
-		}
-		ids[q.ID] = true
 		if q.Environment != nil {
 			if err := q.Environment.Validate(); err != nil {
 				return invalid(err.Error())
@@ -363,42 +403,101 @@ func validate(x *Set) error {
 	}
 	return nil
 }
-func digest(key, flag string) string {
-	h := hmac.New(sha256.New, []byte(key))
-	h.Write([]byte(flag))
-	return hex.EncodeToString(h.Sum(nil))
-}
 func audit(ctx context.Context, tx *sql.Tx, actor, action, id string) error {
 	_, err := tx.ExecContext(ctx, "INSERT INTO audit_logs VALUES(?,?,?,?,?)", auth.RandomToken(), actor, action, id, time.Now().UnixMilli())
 	return err
 }
 func (s *Service) Save(ctx context.Context, actor string, x Set) (string, error) {
-	if x.Library && len(x.Questions) != 1 {
-		return "", invalid("题库条目必须包含一道题目")
-	}
-	if err := validate(&x); err != nil {
-		return "", err
-	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
+	id, err := saveSet(ctx, tx, actor, x)
+	if err != nil {
+		return "", err
+	}
+	return id, tx.Commit()
+}
+
+func saveSet(ctx context.Context, tx *sql.Tx, actor string, x Set) (string, error) {
+	if x.Library && len(x.Questions) != 1 {
+		return "", invalid("题库条目必须包含一道题目")
+	}
+	var err error
+	oldQuestionSources := map[string]string{}
+	if x.ID != "" {
+		rows, err := tx.QueryContext(ctx, "SELECT id,source_id FROM challenges WHERE set_id=? AND source_id IS NOT NULL AND archived=0", x.ID)
+		if err != nil {
+			return "", err
+		}
+		for rows.Next() {
+			var id, source string
+			if err := rows.Scan(&id, &source); err != nil {
+				rows.Close()
+				return "", err
+			}
+			oldQuestionSources[id] = source
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return "", err
+		}
+	}
+	sources := map[string]bool{}
+	for i := range x.Questions {
+		q := &x.Questions[i]
+		if previous := oldQuestionSources[q.ID]; previous != "" {
+			if q.SourceID != "" && q.SourceID != previous {
+				return "", invalid("不能更改已选题目的来源，请移除后重新选择")
+			}
+			q.SourceID = previous
+		}
+		if q.SourceID == "" {
+			continue
+		}
+		if sources[q.SourceID] {
+			return "", invalid("同一竞赛不能重复添加同一道题目")
+		}
+		sources[q.SourceID] = true
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM challenges q JOIN question_library l ON l.set_id=q.set_id WHERE q.id=?)", q.SourceID).Scan(&exists); err != nil {
+			return "", err
+		}
+		if !exists {
+			return "", invalid("所选题库题目不存在，请重新选择")
+		}
+	}
+	if err := validate(&x); err != nil {
+		return "", err
+	}
+	difficultyCodes := map[string]bool{}
 	for _, q := range x.Questions {
+		if q.SourceID != "" {
+			continue
+		}
+		difficultyCodes[q.Difficulty] = true
+		for _, t := range q.Subtasks {
+			if t.Difficulty != "" {
+				difficultyCodes[t.Difficulty] = true
+			}
+		}
+	}
+	for code := range difficultyCodes {
 		var exists int
-		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM difficulties WHERE code=?", q.Difficulty).Scan(&exists); err != nil {
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM difficulty_catalog WHERE code=?", code).Scan(&exists); err != nil {
 			return "", err
 		}
 		if exists == 0 {
 			return "", invalid("所选难度不存在，请刷新后重新选择")
 		}
 	}
-	var key string
-	if err = tx.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='flag_hmac_key'").Scan(&key); err != nil {
-		return "", err
-	}
 	for qi := range x.Questions {
 		q := &x.Questions[qi]
+		if q.SourceID != "" {
+			continue
+		}
 		groups := [][]Attachment{q.Attachments}
 		for _, task := range q.Subtasks {
 			groups = append(groups, task.Attachments)
@@ -423,11 +522,9 @@ func (s *Service) Save(ctx context.Context, actor string, x Set) (string, error)
 			}
 		}
 	}
-	oldQuestionSources := map[string]string{}
-	oldTaskSources := map[string]string{}
-	closedEdit := false
 	retained := map[string]bool{}
 	oldFlags := map[string]string{}
+	oldBindings := map[string]string{}
 	type oldPackage struct{ env, path, sha string }
 	oldPackages := map[string]oldPackage{}
 	if x.ID == "" {
@@ -449,50 +546,29 @@ func (s *Service) Save(ctx context.Context, actor string, x Set) (string, error)
 		if (status != "DRAFT" && status != "CLOSED") || version != x.Version {
 			return "", ErrConflict
 		}
-		for _, spec := range []struct {
-			query  string
-			values map[string]string
-		}{
-			{"SELECT link.challenge_id,link.source_id FROM question_sources link JOIN challenges q ON q.id=link.challenge_id WHERE q.set_id=?", oldQuestionSources},
-			{"SELECT link.subtask_id,link.source_id FROM subtask_sources link JOIN subtasks t ON t.id=link.subtask_id JOIN challenges q ON q.id=t.challenge_id WHERE q.set_id=?", oldTaskSources},
-		} {
-			rows, e := tx.QueryContext(ctx, spec.query, x.ID)
-			if e != nil {
-				return "", e
-			}
-			for rows.Next() {
-				var id, source string
-				if e = rows.Scan(&id, &source); e != nil {
-					rows.Close()
-					return "", e
-				}
-				spec.values[id] = source
-			}
-			e = rows.Err()
-			rows.Close()
-			if e != nil {
-				return "", e
-			}
-		}
-		closedEdit = status == "CLOSED"
-		rows, e := tx.QueryContext(ctx, "SELECT t.id,t.flag_hash FROM subtasks t JOIN challenges q ON q.id=t.challenge_id WHERE q.set_id=?", x.ID)
+		rows, e := tx.QueryContext(ctx, `SELECT t.id,t.flag_text,COALESCE(r.service_keys_json,'[]') FROM subtasks t
+			JOIN challenges q ON q.id=t.challenge_id LEFT JOIN subtask_resources r ON r.subtask_id=t.id
+			WHERE q.set_id=? AND q.source_id IS NULL`, x.ID)
 		if e != nil {
 			return "", e
 		}
 		for rows.Next() {
-			var id, h string
-			if e = rows.Scan(&id, &h); e != nil {
+			var id, flag, bindings string
+			if e = rows.Scan(&id, &flag, &bindings); e != nil {
 				rows.Close()
 				return "", e
 			}
-			oldFlags[id] = h
+			oldFlags[id] = flag
+			if bindings != "[]" && bindings != "null" {
+				oldBindings[id] = bindings
+			}
 		}
 		e = rows.Err()
 		rows.Close()
 		if e != nil {
 			return "", e
 		}
-		rows, e = tx.QueryContext(ctx, "SELECT id,environment_json,package_path,package_sha256 FROM challenges WHERE set_id=?", x.ID)
+		rows, e = tx.QueryContext(ctx, "SELECT id,environment_json,package_path,package_sha256 FROM challenges WHERE set_id=? AND archived=0", x.ID)
 		if e != nil {
 			return "", e
 		}
@@ -510,31 +586,37 @@ func (s *Service) Save(ctx context.Context, actor string, x Set) (string, error)
 		if e != nil {
 			return "", e
 		}
+		if x.Library {
+			if _, ok := oldPackages[x.Questions[0].ID]; !ok {
+				return "", invalid("题库题目标识不能更改")
+			}
+		}
 		_, err = tx.ExecContext(ctx, "UPDATE challenge_sets SET title=?,description=?,starts_at=?,ends_at=?,version=version+1,updated_at=? WHERE id=?", x.Title, x.Description, x.StartsAt, x.EndsAt, time.Now().UnixMilli(), x.ID)
-		if err == nil {
-			if !closedEdit {
-				_, err = tx.ExecContext(ctx, "DELETE FROM challenges WHERE set_id=?", x.ID)
-			} else {
-				chosen := map[string]bool{}
-				for _, q := range x.Questions {
-					chosen[q.ID] = true
+		if err != nil {
+			return "", err
+		}
+		chosen := map[string]bool{}
+		for _, q := range x.Questions {
+			chosen[q.ID] = true
+		}
+		for id := range oldPackages {
+			if status == "CLOSED" || oldQuestionSources[id] != "" {
+				if chosen[id] {
+					retained[id] = true
+					continue
 				}
-				for id := range oldPackages {
-					if chosen[id] {
-						retained[id] = true
-						continue
-					}
-					var attempts int
-					if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM submissions su JOIN subtasks t ON t.id=su.subtask_id WHERE t.challenge_id=?", id).Scan(&attempts); err != nil {
-						return "", err
-					}
-					if attempts > 0 {
-						return "", invalid("该题已有提交记录，不能移除")
-					}
-					if _, err = tx.ExecContext(ctx, "DELETE FROM challenges WHERE id=? AND set_id=?", id, x.ID); err != nil {
-						return "", err
-					}
+				var attempts bool
+				if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM submissions su JOIN subtasks t ON t.id=su.subtask_id
+					JOIN challenges q ON q.id=t.challenge_id WHERE q.id=? OR (q.archived=1 AND q.set_id=? AND q.source_id=?))`,
+					id, x.ID, oldQuestionSources[id]).Scan(&attempts); err != nil {
+					return "", err
 				}
+				if attempts {
+					return "", invalid("该题已有提交记录，不能移除")
+				}
+			}
+			if _, err = tx.ExecContext(ctx, `DELETE FROM challenges WHERE set_id=? AND (id=? OR (archived=1 AND source_id=?))`, x.ID, id, oldQuestionSources[id]); err != nil {
+				return "", err
 			}
 		}
 	}
@@ -547,6 +629,27 @@ func (s *Service) Save(ctx context.Context, actor string, x Set) (string, error)
 		}
 	}
 	for i, q := range x.Questions {
+		if retained[q.ID] {
+			if _, err = tx.ExecContext(ctx, "UPDATE challenges SET position=? WHERE id=? AND set_id=?", i, q.ID, x.ID); err != nil {
+				return "", err
+			}
+			continue
+		}
+		// Reject client-supplied IDs belonging to a different set before INSERT.
+		var count int
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM challenges WHERE id=?", q.ID).Scan(&count); err != nil {
+			return "", err
+		}
+		if count != 0 {
+			return "", ErrConflict
+		}
+		if q.SourceID != "" {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO challenges(id,set_id,title,description,category,difficulty,position,environment_json,source_id)
+				VALUES(?,?,'','','','',?,'null',?)`, q.ID, x.ID, i, q.SourceID); err != nil {
+				return "", err
+			}
+			continue
+		}
 		for ti, tag := range q.Tags {
 			if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO knowledge_points(name) VALUES(?)", tag); err != nil {
 				return "", err
@@ -563,50 +666,8 @@ func (s *Service) Save(ctx context.Context, actor string, x Set) (string, error)
 				return "", err
 			}
 		}
-		if closedEdit && retained[q.ID] {
-			if _, err = tx.ExecContext(ctx, "UPDATE challenges SET position=? WHERE id=? AND set_id=?", i, q.ID, x.ID); err != nil {
-				return "", err
-			}
-			continue
-		}
-		// Reject client-supplied IDs belonging to a different set before INSERT.
-		var count int
-		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM challenges WHERE id=?", q.ID).Scan(&count); err != nil {
-			return "", err
-		}
-		if count != 0 {
-			return "", ErrConflict
-		}
 		env, _ := json.Marshal(q.Environment)
 		p := oldPackages[q.ID]
-		sourceFlags := []string{}
-		sourceTasks := []string{}
-		if q.SourceID != "" {
-			if err = tx.QueryRowContext(ctx, "SELECT environment_json,package_path,package_sha256 FROM challenges WHERE id=?", q.SourceID).Scan(&p.env, &p.path, &p.sha); err != nil {
-				return "", err
-			}
-			rows, e := tx.QueryContext(ctx, "SELECT id,flag_hash FROM subtasks WHERE challenge_id=? ORDER BY position,id", q.SourceID)
-			if e != nil {
-				return "", e
-			}
-			for rows.Next() {
-				var sourceTask, h string
-				if e = rows.Scan(&sourceTask, &h); e != nil {
-					rows.Close()
-					return "", e
-				}
-				sourceTasks = append(sourceTasks, sourceTask)
-				sourceFlags = append(sourceFlags, h)
-			}
-			e = rows.Err()
-			rows.Close()
-			if e != nil {
-				return "", e
-			}
-			if len(sourceFlags) != len(q.Subtasks) {
-				return "", invalid("所选题目已变化，请重新选择")
-			}
-		}
 		if q.PackageToken != "" {
 			err = tx.QueryRowContext(ctx, "SELECT environment_json,package_path,package_sha256 FROM staged_packages WHERE token=? AND actor_id=? AND expires_at>?", q.PackageToken, actor, time.Now().UnixMilli()).Scan(&p.env, &p.path, &p.sha)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -625,27 +686,14 @@ func (s *Service) Save(ctx context.Context, actor string, x Set) (string, error)
 		if !packageConfigurationMatches(p.env, q.Environment) {
 			p = oldPackage{}
 		}
-		_, err = tx.ExecContext(ctx, "INSERT INTO challenges VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", q.ID, x.ID, q.Title, q.Description, q.Category, q.Difficulty, i, string(env), p.path, p.sha, attachmentJSON(q.Attachments), solutionDocumentJSON(q.SolutionDocument), tagsJSON(q.Tags))
+		_, err = tx.ExecContext(ctx, "INSERT INTO challenges(id,set_id,title,description,category,difficulty,position,environment_json,package_path,package_sha256,attachments_json,solution_document_json,tags_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", q.ID, x.ID, q.Title, q.Description, q.Category, q.Difficulty, i, string(env), p.path, p.sha, attachmentJSON(q.Attachments), solutionDocumentJSON(q.SolutionDocument), tagsJSON(q.Tags))
 		if err != nil {
 			return "", err
 		}
-		if q.SourceID != "" {
-			if _, err = tx.ExecContext(ctx, "INSERT INTO question_sources VALUES(?,?)", q.ID, q.SourceID); err != nil {
-				return "", err
-			}
-		}
-		if source := oldQuestionSources[q.ID]; q.SourceID == "" && source != "" {
-			if _, err = tx.ExecContext(ctx, "INSERT INTO question_sources VALUES(?,?)", q.ID, source); err != nil {
-				return "", err
-			}
-		}
 		for j, t := range q.Subtasks {
-			h := oldFlags[t.ID]
-			if q.SourceID != "" {
-				h = sourceFlags[j]
-			}
-			if t.Flag != "" {
-				h = digest(key, t.Flag)
+			flag := oldFlags[t.ID]
+			if t.Flag != "" || t.ClearFlag {
+				flag = t.Flag
 			}
 			if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM subtasks WHERE id=?", t.ID).Scan(&count); err != nil {
 				return "", err
@@ -653,34 +701,69 @@ func (s *Service) Save(ctx context.Context, actor string, x Set) (string, error)
 			if count != 0 {
 				return "", ErrConflict
 			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO subtasks VALUES(?,?,?,?,?,?,?,?)", t.ID, q.ID, t.Title, t.Content, t.Points, t.ServiceKey, h, j); err != nil {
+			if _, err = tx.ExecContext(ctx, "INSERT INTO subtasks(id,challenge_id,title,content,points,service_key,flag_text,position,difficulty) VALUES(?,?,?,?,?,?,?,?,?)", t.ID, q.ID, t.Title, t.Content, t.Points, t.ServiceKey, flag, j, t.Difficulty); err != nil {
 				return "", err
-			}
-			if q.SourceID != "" {
-				if _, err = tx.ExecContext(ctx, "INSERT INTO subtask_sources VALUES(?,?)", t.ID, sourceTasks[j]); err != nil {
-					return "", err
-				}
-			}
-			if source := oldTaskSources[t.ID]; q.SourceID == "" && source != "" {
-				if _, err = tx.ExecContext(ctx, "INSERT INTO subtask_sources VALUES(?,?)", t.ID, source); err != nil {
-					return "", err
-				}
 			}
 			services, _ := json.Marshal(t.ServiceKeys)
 			if _, err = tx.ExecContext(ctx, "INSERT INTO subtask_resources VALUES(?,?,?)", t.ID, attachmentJSON(t.Attachments), string(services)); err != nil {
 				return "", err
 			}
-
 		}
 	}
-	if err = syncSubtaskBindings(ctx, tx); err != nil {
+	if x.Library {
+		q := x.Questions[0]
+		old := oldPackages[q.ID]
+		var env, sha string
+		if err = tx.QueryRowContext(ctx, "SELECT environment_json,package_sha256 FROM challenges WHERE id=?", q.ID).Scan(&env, &sha); err != nil {
+			return "", err
+		}
+		bindingsChanged := false
+		for _, t := range q.Subtasks {
+			if len(t.ServiceKeys) > 0 {
+				keys, _ := json.Marshal(t.ServiceKeys)
+				bindingsChanged = bindingsChanged || string(keys) != oldBindings[t.ID]
+				delete(oldBindings, t.ID)
+			}
+		}
+		if err = refreshLibraryReferences(ctx, tx, q.ID, old.env != env || old.sha != sha, bindingsChanged || len(oldBindings) > 0); err != nil {
+			return "", err
+		}
+	} else if _, err = tx.ExecContext(ctx, addSubtaskReferencesSQL+` WHERE challenge_id IN
+		(SELECT id FROM challenges WHERE set_id=?)`, x.ID); err != nil {
 		return "", err
 	}
 	if err = audit(ctx, tx, actor, "set.save", x.ID); err != nil {
 		return "", err
 	}
-	return x.ID, tx.Commit()
+	return x.ID, nil
 }
+
+const addSubtaskReferencesSQL = `INSERT INTO subtasks(id,challenge_id,title,content,points,service_key,flag_text,position,difficulty,source_id)
+	SELECT lower(hex(randomblob(32))),challenge_id,'','',1,'','',0,'',source_id FROM competition_subtask_references_needed`
+
+func refreshLibraryReferences(ctx context.Context, tx *sql.Tx, source string, packageChanged, bindingsChanged bool) error {
+	if _, err := tx.ExecContext(ctx, addSubtaskReferencesSQL+" WHERE question_source_id=?", source); err != nil {
+		return err
+	}
+	if packageChanged {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM runtime_verifications WHERE challenge_id IN
+			(SELECT id FROM challenges WHERE source_id=?)`, source); err != nil {
+			return err
+		}
+	}
+	if packageChanged || bindingsChanged {
+		if _, err := tx.ExecContext(ctx, `UPDATE runtime_instances SET state='FAILED',details='[]' WHERE challenge_id IN (
+			SELECT id FROM challenges WHERE id=?1 OR source_id=?1
+			UNION ALL SELECT t.id FROM subtasks t JOIN challenges q ON q.id=t.challenge_id WHERE q.id=?1 OR q.source_id=?1
+		)`, source); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE challenge_sets SET version=version+1,updated_at=?
+		WHERE id IN (SELECT set_id FROM challenges WHERE source_id=? AND archived=0)`, time.Now().UnixMilli(), source)
+	return err
+}
+
 func (s *Service) Transition(ctx context.Context, actor, id, target string, version int) error {
 	if target != "PUBLISHED" && target != "CLOSED" {
 		return invalid("发布状态无效")
@@ -711,26 +794,26 @@ func (s *Service) Transition(ctx context.Context, actor, id, target string, vers
 			return invalid("结束时间已经过去，不能发布")
 		}
 		var n int
-		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM challenges WHERE set_id=?", id).Scan(&n); err != nil {
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM resolved_questions WHERE set_id=?", id).Scan(&n); err != nil {
 			return err
 		}
 		if n == 0 {
 			return invalid("套题至少需要一道题目")
 		}
-		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM challenges q WHERE q.set_id=? AND NOT EXISTS (SELECT 1 FROM subtasks t WHERE t.challenge_id=q.id)", id).Scan(&n); err != nil {
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM resolved_questions q WHERE q.set_id=? AND NOT EXISTS (SELECT 1 FROM resolved_subtasks t WHERE t.challenge_id=q.id)", id).Scan(&n); err != nil {
 			return err
 		}
 		if n > 0 {
 			return invalid("发布前每道题目至少需要一个小题")
 		}
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM subtasks t JOIN challenges q ON q.id=t.challenge_id WHERE q.set_id=? AND t.flag_hash=''`, id).Scan(&n); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM resolved_subtasks t JOIN resolved_questions q ON q.id=t.challenge_id WHERE q.set_id=? AND t.flag_text=''`, id).Scan(&n); err != nil {
 			return err
 		}
 		if n > 0 {
 			return invalid("发布前请为所有小题设置非空 Flag")
 		}
 		// Container-based releases require runtime validation, not just package parsing.
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM challenges q WHERE q.set_id=? AND q.environment_json!='null' AND NOT EXISTS (SELECT 1 FROM runtime_verifications v WHERE v.challenge_id=q.id AND v.package_sha256=q.package_sha256 AND v.environment_json=q.environment_json AND v.engine_id=? AND q.package_sha256!='')`, id, s.RuntimeEngineID).Scan(&n); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM resolved_questions q WHERE q.set_id=? AND q.environment_json!='null' AND NOT EXISTS (SELECT 1 FROM runtime_verifications v WHERE v.challenge_id=q.id AND v.package_sha256=q.package_sha256 AND v.environment_json=q.environment_json AND v.engine_id=? AND q.package_sha256!='')`, id, s.RuntimeEngineID).Scan(&n); err != nil {
 			return err
 		}
 		if n > 0 {
@@ -751,6 +834,13 @@ func (s *Service) Delete(ctx context.Context, actor, id string, version int) err
 		return err
 	}
 	defer tx.Rollback()
+	var referenced bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM challenges src JOIN challenges q ON q.source_id=src.id WHERE src.set_id=?)`, id).Scan(&referenced); err != nil {
+		return err
+	}
+	if referenced {
+		return invalid("该题目已被竞赛引用，不能删除")
+	}
 	r, err := tx.ExecContext(ctx, "DELETE FROM challenge_sets WHERE id=? AND status='DRAFT' AND version=?", id, version)
 	if err != nil {
 		return err
@@ -781,10 +871,10 @@ func (s *Service) Submit(ctx context.Context, user, subtask, flag string) (Submi
 		return result, err
 	}
 	defer tx.Rollback()
-	var hash, key, status string
+	var expectedFlag, status string
 	var points, n int
 	var start, end int64
-	if err = tx.QueryRowContext(ctx, `SELECT t.flag_hash,t.points,c.status,c.starts_at,c.ends_at FROM subtasks t JOIN challenges q ON q.id=t.challenge_id JOIN challenge_sets c ON c.id=q.set_id WHERE t.id=? AND c.status='PUBLISHED'`, subtask).Scan(&hash, &points, &status, &start, &end); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT t.flag_text,t.points,c.status,c.starts_at,c.ends_at FROM resolved_subtasks t JOIN resolved_questions q ON q.id=t.challenge_id JOIN challenge_sets c ON c.id=q.set_id WHERE t.id=? AND c.status='PUBLISHED'`, subtask).Scan(&expectedFlag, &points, &status, &start, &end); err != nil {
 		return result, err
 	}
 	now := time.Now().UnixMilli()
@@ -797,16 +887,16 @@ func (s *Service) Submit(ctx context.Context, user, subtask, flag string) (Submi
 	if n >= 20 {
 		return result, ErrRate
 	}
-	if err = tx.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='flag_hmac_key'").Scan(&key); err != nil {
-		return result, err
-	}
-	result.Correct = hmac.Equal([]byte(hash), []byte(digest(key, flag)))
+	result.Correct = flag == expectedFlag
 	submission := auth.RandomToken()
 	if _, err = tx.ExecContext(ctx, "INSERT INTO submissions VALUES(?,?,?,?,?)", submission, user, subtask, result.Correct, now); err != nil {
 		return result, err
 	}
 	if result.Correct {
-		r, e := tx.ExecContext(ctx, "INSERT INTO solves VALUES(?,?,?,?,?) ON CONFLICT(user_id,subtask_id) DO NOTHING", user, subtask, submission, points, now)
+		r, e := tx.ExecContext(ctx, `INSERT INTO solves SELECT ?,?,?,?,? WHERE NOT EXISTS (
+			SELECT 1 FROM competition_subtask_activity a JOIN solves so ON so.subtask_id=a.original_id
+			WHERE a.current_id=? AND so.user_id=?
+		)`, user, subtask, submission, points, now, subtask, user)
 		if e != nil {
 			return result, e
 		}
@@ -835,7 +925,7 @@ func (s *Service) Leaderboard(ctx context.Context, id string, admin bool) ([]Ran
 	if !admin && status != "PUBLISHED" {
 		return nil, sql.ErrNoRows
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT u.id,u.display_name,sum(so.points),count(*),max(so.solved_at) FROM solves so JOIN users u ON u.id=so.user_id JOIN subtasks t ON t.id=so.subtask_id JOIN challenges q ON q.id=t.challenge_id WHERE q.set_id=? GROUP BY u.id,u.display_name ORDER BY sum(so.points) DESC,max(so.solved_at),u.id LIMIT 500`, id)
+	rows, err := s.DB.QueryContext(ctx, `SELECT u.id,u.display_name,sum(so.points),count(*),max(so.solved_at) FROM solves so JOIN users u ON u.id=so.user_id JOIN subtasks t ON t.id=so.subtask_id JOIN challenges q ON q.id=t.challenge_id WHERE q.set_id=? AND u.role='PLAYER' GROUP BY u.id,u.display_name ORDER BY sum(so.points) DESC,max(so.solved_at),u.id LIMIT 500`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -864,7 +954,7 @@ func (s *Service) History(ctx context.Context, user, set string) ([]Submission, 
 	if err := s.DB.QueryRowContext(ctx, "SELECT status FROM challenge_sets WHERE id=? AND status='PUBLISHED'", set).Scan(&status); err != nil {
 		return nil, err
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT su.id,su.subtask_id,t.title,su.correct,su.created_at FROM submissions su JOIN subtasks t ON t.id=su.subtask_id JOIN challenges q ON q.id=t.challenge_id WHERE su.user_id=? AND q.set_id=? ORDER BY su.created_at DESC,su.id DESC LIMIT 100`, user, set)
+	rows, err := s.DB.QueryContext(ctx, `SELECT su.id,su.subtask_id,COALESCE(src.title,NULLIF(t.title,''),'已移除的小题'),su.correct,su.created_at FROM submissions su JOIN subtasks t ON t.id=su.subtask_id JOIN challenges q ON q.id=t.challenge_id LEFT JOIN subtasks src ON src.id=t.source_id AND src.challenge_id=q.source_id WHERE su.user_id=? AND q.set_id=? ORDER BY su.created_at DESC,su.id DESC LIMIT 100`, user, set)
 	if err != nil {
 		return nil, err
 	}
@@ -899,6 +989,10 @@ func (s *Service) AttachPackage(ctx context.Context, actor, set, question string
 	if n != 1 {
 		return ErrConflict
 	}
+	var oldEnv, oldSHA string
+	if err = tx.QueryRowContext(ctx, "SELECT environment_json,package_sha256 FROM challenges WHERE id=? AND set_id=? AND source_id IS NULL", question, set).Scan(&oldEnv, &oldSHA); err != nil {
+		return err
+	}
 	data, _ := json.Marshal(m)
 	r, err = tx.ExecContext(ctx, "UPDATE challenges SET environment_json=?,package_path=?,package_sha256=? WHERE id=? AND set_id=?", string(data), path, sha, question, set)
 	if err != nil {
@@ -907,6 +1001,11 @@ func (s *Service) AttachPackage(ctx context.Context, actor, set, question string
 	n, _ = r.RowsAffected()
 	if n != 1 {
 		return sql.ErrNoRows
+	}
+	if oldEnv != string(data) || oldSHA != sha {
+		if err = refreshLibraryReferences(ctx, tx, question, true, false); err != nil {
+			return err
+		}
 	}
 	if err = audit(ctx, tx, actor, "environment.package.validated", question); err != nil {
 		return err
@@ -948,62 +1047,4 @@ func (s *Service) UpdateInfo(ctx context.Context, actor, id string, input Set) e
 		return err
 	}
 	return tx.Commit()
-}
-
-func (s *Service) syncBindings(ctx context.Context) error {
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := syncSubtaskBindings(ctx, tx); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-func syncSubtaskBindings(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT r.subtask_id,t.challenge_id,q.set_id,
- COALESCE((SELECT json_group_array(k.value) FROM json_each(src.service_keys_json) k
- WHERE EXISTS (SELECT 1 FROM json_each(q.environment_json,'$.services') service WHERE json_extract(service.value,'$.key')=k.value)), '[]') AS bindings
- FROM subtask_sources link JOIN subtask_resources r ON r.subtask_id=link.subtask_id
- JOIN subtask_resources src ON src.subtask_id=link.source_id
- JOIN subtasks t ON t.id=r.subtask_id JOIN challenges q ON q.id=t.challenge_id
- JOIN subtasks st ON st.id=link.source_id JOIN challenges sq ON sq.id=st.challenge_id
- JOIN question_library library ON library.set_id=sq.set_id
- WHERE COALESCE(r.service_keys_json,'null') != COALESCE((SELECT json_group_array(k.value) FROM json_each(src.service_keys_json) k
- WHERE EXISTS (SELECT 1 FROM json_each(q.environment_json,'$.services') service WHERE json_extract(service.value,'$.key')=k.value)), '[]')`)
-	if err != nil {
-		return err
-	}
-	type change struct{ task, question, set, bindings string }
-	changes := []change{}
-	for rows.Next() {
-		var c change
-		if err := rows.Scan(&c.task, &c.question, &c.set, &c.bindings); err != nil {
-			rows.Close()
-			return err
-		}
-		changes = append(changes, c)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	sets := map[string]bool{}
-	for _, c := range changes {
-		if _, err := tx.ExecContext(ctx, "UPDATE subtask_resources SET service_keys_json=? WHERE subtask_id=?", c.bindings, c.task); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "UPDATE runtime_instances SET state='FAILED',details='[]' WHERE challenge_id IN (?,?)", c.task, c.question); err != nil {
-			return err
-		}
-		sets[c.set] = true
-	}
-	for id := range sets {
-		if _, err := tx.ExecContext(ctx, "UPDATE challenge_sets SET version=version+1,updated_at=? WHERE id=?", time.Now().UnixMilli(), id); err != nil {
-			return err
-		}
-	}
-	return nil
 }

@@ -11,11 +11,11 @@ import (
 	"syscall"
 	"time"
 
-	"huashan/internal/api"
-	"huashan/internal/auth"
-	"huashan/internal/database"
-	dockerruntime "huashan/internal/runtime"
-	"huashan/internal/storage"
+	"guanlan/internal/api"
+	"guanlan/internal/auth"
+	"guanlan/internal/database"
+	dockerruntime "guanlan/internal/runtime"
+	"guanlan/internal/storage"
 )
 
 func main() {
@@ -69,7 +69,7 @@ func run() error {
 	defer stop()
 	errs := make(chan error, 1)
 	go func() {
-		log.Printf("Huashan listening on %s; root=%s", cfg.Listen, root.Path)
+		log.Printf("观澜 listening on %s; root=%s", cfg.Listen, root.Path)
 		errs <- server.ListenAndServe()
 	}()
 	ticker := time.NewTicker(time.Hour)
@@ -106,7 +106,7 @@ func initializeAdmin(ctx context.Context, service *auth.Service, cfg config) err
 		return nil
 	}
 	if len(cfg.Password) < 12 || len(cfg.Password) > 128 {
-		return fmt.Errorf("首次启动请设置 HUASHAN_ADMIN_PASSWORD（12–128 字节）；INI password 仅作兼容")
+		return fmt.Errorf("首次启动请设置 GUANLAN_ADMIN_PASSWORD（12–128 字节）；INI password 仅作兼容")
 	}
 	if _, err := service.CreateUser(ctx, "", cfg.Username, "管理员", cfg.Password, "ADMIN", true); err != nil {
 		return fmt.Errorf("初始化管理员失败: %w", err)

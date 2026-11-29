@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"huashan/internal/auth"
-	"huashan/internal/environment"
+	"guanlan/internal/auth"
+	"guanlan/internal/environment"
 )
 
 type Manager struct {
@@ -259,7 +259,7 @@ func (m *Manager) compensate(id string) error {
 func (m *Manager) packageInfo(ctx context.Context, question string) (environment.Manifest, string, string, string, error) {
 	var manifest environment.Manifest
 	var raw, path, sha string
-	err := m.DB.QueryRowContext(ctx, "SELECT environment_json,package_path,package_sha256 FROM challenges WHERE id=?", question).Scan(&raw, &path, &sha)
+	err := m.DB.QueryRowContext(ctx, "SELECT environment_json,package_path,package_sha256 FROM resolved_questions WHERE id=?", question).Scan(&raw, &path, &sha)
 	if err != nil {
 		return manifest, raw, path, sha, err
 	}
@@ -277,11 +277,12 @@ func (m *Manager) Verify(ctx context.Context, question string, version int) erro
 	}
 	defer m.unlock()
 	var actual int
-	var status string
-	if err := m.DB.QueryRowContext(ctx, "SELECT s.version,s.status FROM challenge_sets s JOIN challenges q ON q.set_id=s.id WHERE q.id=?", question).Scan(&actual, &status); err != nil {
+	var editable bool
+	if err := m.DB.QueryRowContext(ctx, `SELECT s.version,s.status IN ('DRAFT','CLOSED') OR q.source_id IS NOT NULL
+		FROM challenge_sets s JOIN resolved_questions q ON q.set_id=s.id WHERE q.id=?`, question).Scan(&actual, &editable); err != nil {
 		return err
 	}
-	if actual != version || (status != "DRAFT" && status != "CLOSED") {
+	if actual != version || !editable {
 		return fmt.Errorf("内容已变化或已发布，请刷新后重试")
 	}
 	manifest, raw, path, sha, err := m.packageInfo(ctx, question)
@@ -321,7 +322,7 @@ func (m *Manager) Verify(ctx context.Context, question string, version int) erro
 		return fmt.Errorf("试运行成功但清理失败，暂不能发布: %w", cleanupErr)
 	}
 	progress(ctx, "保存验收结果")
-	result, err := m.DB.ExecContext(ctx, `INSERT OR REPLACE INTO runtime_verifications SELECT q.id,q.package_sha256,q.environment_json,?,? FROM challenges q JOIN challenge_sets s ON s.id=q.set_id WHERE q.id=? AND q.environment_json=? AND q.package_sha256=? AND s.version=? AND s.status IN ('DRAFT','CLOSED')`, engineID, time.Now().UnixMilli(), question, raw, sha, version)
+	result, err := m.DB.ExecContext(ctx, `INSERT OR REPLACE INTO runtime_verifications SELECT q.id,q.package_sha256,q.environment_json,?,? FROM resolved_questions q JOIN challenge_sets s ON s.id=q.set_id WHERE q.id=? AND q.environment_json=? AND q.package_sha256=? AND s.version=? AND (s.status IN ('DRAFT','CLOSED') OR q.source_id IS NOT NULL)`, engineID, time.Now().UnixMilli(), question, raw, sha, version)
 	if err != nil {
 		return err
 	}
@@ -370,7 +371,7 @@ func (m *Manager) alive(ctx context.Context, id, question string) (bool, error) 
 		return false, err
 	}
 	var raw string
-	if err := m.DB.QueryRowContext(ctx, "SELECT environment_json FROM challenges WHERE id=?", parent).Scan(&raw); err != nil {
+	if err := m.DB.QueryRowContext(ctx, "SELECT environment_json FROM resolved_questions WHERE id=?", parent).Scan(&raw); err != nil {
 		return false, err
 	}
 	var manifest environment.Manifest
@@ -410,9 +411,10 @@ func (m *Manager) Start(ctx context.Context, user, question string) (Instance, e
 		return Instance{}, err
 	}
 	var end int64
+	var version int
 	var engineID string
 	now := time.Now().UnixMilli()
-	err = m.DB.QueryRowContext(ctx, `SELECT s.ends_at,v.engine_id FROM challenges q JOIN challenge_sets s ON s.id=q.set_id JOIN runtime_verifications v ON v.challenge_id=q.id AND v.package_sha256=q.package_sha256 AND v.environment_json=q.environment_json WHERE q.id=? AND s.status='PUBLISHED' AND s.starts_at<=? AND s.ends_at>?`, parent, now, now).Scan(&end, &engineID)
+	err = m.DB.QueryRowContext(ctx, `SELECT s.ends_at,v.engine_id,s.version FROM resolved_questions q JOIN challenge_sets s ON s.id=q.set_id JOIN runtime_verifications v ON v.challenge_id=q.id AND v.package_sha256=q.package_sha256 AND v.environment_json=q.environment_json WHERE q.id=? AND s.status='PUBLISHED' AND s.starts_at<=? AND s.ends_at>?`, parent, now, now).Scan(&end, &engineID, &version)
 	if err != nil {
 		return Instance{}, fmt.Errorf("当前题目未发布、未开放、已结束或环境未通过验收")
 	}
@@ -481,17 +483,19 @@ func (m *Manager) Start(ctx context.Context, user, question string) (Instance, e
 		return fail(err)
 	}
 	x.ExpiresAt = expires
-	// Publication may have closed while Docker was starting.
-	var open int
-	if err = m.DB.QueryRowContext(ctx, `SELECT count(*) FROM challenges q JOIN challenge_sets s ON s.id=q.set_id JOIN users u ON u.id=? WHERE q.id=? AND s.status='PUBLISHED' AND s.ends_at>? AND u.status='ACTIVE'`, user, parent, time.Now().UnixMilli()).Scan(&open); err != nil {
-		return fail(err)
-	}
-	if open != 1 {
-		return fail(fmt.Errorf("环境启动期间比赛已结束或账号已停用"))
-	}
+	// A bank edit may have changed the package or bindings while Docker was starting.
 	details, _ := json.Marshal(x.Endpoints)
-	if _, err = m.DB.ExecContext(ctx, "UPDATE runtime_instances SET state='RUNNING',details=? WHERE id=?", string(details), id); err != nil {
+	result, err := m.DB.ExecContext(ctx, `UPDATE runtime_instances SET state='RUNNING',details=? WHERE id=? AND state='STARTING'
+		AND EXISTS (SELECT 1 FROM resolved_questions q JOIN challenge_sets s ON s.id=q.set_id JOIN users u ON u.id=?
+			WHERE q.id=? AND s.version=? AND s.status='PUBLISHED' AND s.starts_at<=? AND s.ends_at>? AND u.status='ACTIVE')`,
+		string(details), id, user, parent, version, time.Now().UnixMilli(), time.Now().UnixMilli())
+	if err != nil {
 		return fail(err)
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return fail(err)
+	} else if n != 1 {
+		return fail(fmt.Errorf("环境启动期间竞赛状态、题目配置或账号状态已变化"))
 	}
 	return x, nil
 }
@@ -514,7 +518,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		return err
 	}
 	defer m.unlock()
-	rows, err := m.DB.QueryContext(ctx, `SELECT r.id FROM runtime_instances r LEFT JOIN subtasks t ON t.id=r.challenge_id LEFT JOIN challenges q ON q.id=COALESCE(t.challenge_id,r.challenge_id) LEFT JOIN challenge_sets s ON s.id=q.set_id LEFT JOIN users u ON u.id=r.user_id WHERE r.state!='RUNNING' OR r.expires_at<=? OR s.status IS NULL OR s.status!='PUBLISHED' OR s.ends_at<=? OR u.status IS NULL OR u.status!='ACTIVE'`, time.Now().UnixMilli(), time.Now().UnixMilli())
+	rows, err := m.DB.QueryContext(ctx, `SELECT r.id FROM runtime_instances r LEFT JOIN resolved_subtasks t ON t.id=r.challenge_id LEFT JOIN resolved_questions q ON q.id=COALESCE(t.challenge_id,r.challenge_id) LEFT JOIN challenge_sets s ON s.id=q.set_id LEFT JOIN users u ON u.id=r.user_id WHERE r.state!='RUNNING' OR r.expires_at<=? OR s.status IS NULL OR s.status!='PUBLISHED' OR s.ends_at<=? OR u.status IS NULL OR u.status!='ACTIVE'`, time.Now().UnixMilli(), time.Now().UnixMilli())
 	if err != nil {
 		return err
 	}
@@ -599,7 +603,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 // runtimeTarget resolves a subtask's services and their transitive dependencies.
 func (m *Manager) runtimeTarget(ctx context.Context, target string) (string, []string, error) {
 	var parent, raw string
-	err := m.DB.QueryRowContext(ctx, `SELECT t.challenge_id,r.service_keys_json FROM subtasks t JOIN subtask_resources r ON r.subtask_id=t.id WHERE t.id=?`, target).Scan(&parent, &raw)
+	err := m.DB.QueryRowContext(ctx, `SELECT challenge_id,service_keys_json FROM resolved_subtasks WHERE id=?`, target).Scan(&parent, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return target, nil, nil
 	}

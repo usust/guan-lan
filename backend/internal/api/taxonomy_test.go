@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"huashan/internal/auth"
-	"huashan/internal/competition"
-	"huashan/internal/database"
-	"huashan/internal/storage"
+	"guanlan/internal/auth"
+	"guanlan/internal/competition"
+	"guanlan/internal/database"
+	"guanlan/internal/storage"
 )
 
 func TestTaxonomyManagementHTTP(t *testing.T) {
@@ -102,24 +102,15 @@ func TestTaxonomyManagementHTTP(t *testing.T) {
 		}
 	}
 	for _, p := range [][2]string{{"身份认证", ""}, {"会话管理", "身份认证"}} {
-		if w := call("POST", "/admin/knowledge-points", map[string]string{"name": p[0], "parent_name": p[1], "owner_type": "WEB"}, admin, csrf); w.Code != 201 {
+		if w := call("POST", "/admin/knowledge-points", map[string]string{"name": p[0], "parent_name": p[1]}, admin, csrf); w.Code != 201 {
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
-	if w := call("POST", "/admin/knowledge-points", map[string]string{"name": "未归属新知识点"}, admin, csrf); w.Code != 400 {
-		t.Fatal("accepted unowned new knowledge", w.Code, w.Body.String())
+	if w := call("PUT", "/admin/knowledge-points/身份认证/types", map[string]any{"types": []string{"WEB"}}, admin, csrf); w.Code != 404 {
+		t.Fatal("ownership endpoint still exists", w.Code, w.Body.String())
 	}
-	if w := call("PUT", "/admin/knowledge-points/身份认证/types", map[string]any{"types": []string{"WEB", "逆向"}}, admin, csrf); w.Code != 400 {
-		t.Fatal("accepted multi ownership", w.Code, w.Body.String())
-	}
-	if w := call("POST", "/admin/knowledge-points", map[string]string{"name": "二进制考点", "owner_type": "MISC"}, admin, csrf); w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-	if w := call("DELETE", "/admin/question-types/MISC", nil, admin, csrf); w.Code != 409 {
-		t.Fatal("deleted owning type", w.Code, w.Body.String())
-	}
-	if w := call("PUT", "/admin/knowledge-points/身份认证/types", map[string]any{"types": []string{"WEB"}}, admin, csrf); w.Code != 200 {
-		t.Fatal(w.Code, w.Body.String())
+	if w := call("DELETE", "/admin/question-types/MISC", nil, admin, csrf); w.Code != 200 {
+		t.Fatal("could not delete unused type", w.Code, w.Body.String())
 	}
 	if w := call("PUT", "/admin/knowledge-points/身份认证/parent", map[string]string{"parent_name": "会话管理"}, admin, csrf); w.Code != 400 {
 		t.Fatal("knowledge cycle", w.Code, w.Body.String())
@@ -127,8 +118,21 @@ func TestTaxonomyManagementHTTP(t *testing.T) {
 	if w := call("GET", "/admin/knowledge-points", nil, player, ""); w.Code != 403 {
 		t.Fatal("player knowledge access", w.Code)
 	}
-	if w := call("GET", "/admin/knowledge-points", nil, admin, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"parent_name":"身份认证"`) || !strings.Contains(w.Body.String(), `"types":["WEB"]`) {
+	if w := call("GET", "/admin/knowledge-points", nil, admin, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"parent_name":"身份认证"`) || strings.Contains(w.Body.String(), `"owner_type"`) {
 		t.Fatal("knowledge hierarchy", w.Code, w.Body.String())
+	}
+
+	if w := call("POST", "/admin/knowledge-points", map[string]string{"name": "OAuth/身份认证"}, admin, csrf); w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := call("PUT", "/admin/knowledge-points/parent", map[string]string{"name": "OAuth/身份认证", "parent_name": "会话管理"}, admin, csrf); w.Code != 200 {
+		t.Fatal("move knowledge point", w.Code, w.Body.String())
+	}
+	if w := call("GET", "/admin/knowledge-points", nil, admin, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"name":"OAuth/身份认证","parent_name":"会话管理"`) {
+		t.Fatal("moved knowledge point", w.Code, w.Body.String())
+	}
+	if w := call("POST", "/admin/taxonomy/tag/change", map[string]string{"source": "OAuth/身份认证", "mode": "delete"}, admin, csrf); w.Code != 200 {
+		t.Fatal("delete moved knowledge point", w.Code, w.Body.String())
 	}
 
 	change := map[string]string{"source": "PWN", "target": "二进制安全", "mode": "rename"}
@@ -158,15 +162,15 @@ func TestTaxonomyManagementHTTP(t *testing.T) {
 	if _, err = service.Save(ctx, actor, competition.Set{Title: "竞赛", EndsAt: time.Now().Add(time.Hour).UnixMilli(), Questions: []competition.Question{{Title: "副本", Category: "WEB", Difficulty: "EASY", Tags: []string{"jwt"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	initial := call("GET", "/admin/question-types", nil, admin, "")
+	initial := call("GET", "/admin/knowledge-points", nil, admin, "")
 	var grouped struct {
 		Data struct {
 			Tags []struct {
 				Usage int `json:"usage_count"`
-			} `json:"tag_items"`
+			} `json:"items"`
 		}
 	}
-	if err = json.Unmarshal(initial.Body.Bytes(), &grouped); err != nil || len(grouped.Data.Tags) != 1 || grouped.Data.Tags[0].Usage != 2 {
+	if err = json.Unmarshal(initial.Body.Bytes(), &grouped); err != nil || len(grouped.Data.Tags) != 3 || grouped.Data.Tags[0].Usage != 2 {
 		t.Fatal("case variants not grouped", initial.Body.String(), err)
 	}
 	x, err := service.Get(ctx, id, actor, true)
@@ -197,17 +201,17 @@ func TestTaxonomyManagementHTTP(t *testing.T) {
 	if w := call("POST", "/admin/taxonomy/tag/change", change, admin, csrf); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	w := call("GET", "/admin/question-types", nil, admin, "")
+	w := call("GET", "/admin/knowledge-points", nil, admin, "")
 	var response struct {
 		Data struct {
 			Tags []struct {
 				Name    string `json:"name"`
 				Library int    `json:"question_count"`
 				Usage   int    `json:"usage_count"`
-			} `json:"tag_items"`
+			} `json:"items"`
 		}
 	}
-	if err = json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Data.Tags) != 1 {
+	if err = json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Data.Tags) != 3 {
 		t.Fatal(w.Code, w.Body.String(), err)
 	}
 	tag := response.Data.Tags[0]

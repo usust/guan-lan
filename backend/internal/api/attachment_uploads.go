@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"huashan/internal/auth"
-	"huashan/internal/storage"
+	"guanlan/internal/auth"
+	"guanlan/internal/storage"
 )
 
 type attachmentUpload struct {
@@ -308,13 +308,12 @@ func (s *Server) downloadStoredAttachment(c *gin.Context) {
 		// Check exact file references without loading entire sets (including inline
 		// attachments) or running the write-side binding synchronization in Get.
 		err = s.auth.DB.QueryRowContext(c.Request.Context(), `SELECT EXISTS (
-          SELECT 1 FROM challenges c JOIN challenge_sets s ON s.id=c.set_id
+          SELECT 1 FROM resolved_questions c JOIN challenge_sets s ON s.id=c.set_id
           WHERE s.status='PUBLISHED'
             AND NOT EXISTS (SELECT 1 FROM question_library l WHERE l.set_id=s.id)
             AND (EXISTS (SELECT 1 FROM json_each(c.attachments_json) a
                          WHERE json_extract(a.value,'$.file_id')=?)
-              OR EXISTS (SELECT 1 FROM subtasks t JOIN subtask_resources r ON r.subtask_id=t.id,
-                         json_each(r.attachments_json) a
+              OR EXISTS (SELECT 1 FROM resolved_subtasks t, json_each(t.attachments_json) a
                          WHERE t.challenge_id=c.id AND json_extract(a.value,'$.file_id')=?))
         )`, id, id).Scan(&allowed)
 		if err != nil {

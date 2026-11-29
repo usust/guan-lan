@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"huashan/internal/competition"
-	"huashan/internal/database"
-	"huashan/internal/environment"
-	runner "huashan/internal/runtime"
+	"guanlan/internal/competition"
+	"guanlan/internal/database"
+	"guanlan/internal/environment"
+	runner "guanlan/internal/runtime"
 )
 
 // Opt-in: uses only a caller-selected local archive and newly labeled resources.

@@ -8,7 +8,7 @@ import (
 	"sort"
 	"time"
 
-	"huashan/internal/environment"
+	"guanlan/internal/environment"
 )
 
 // Status only exposes environments explicitly started for this subtask. Merely
@@ -63,7 +63,7 @@ func (m *Manager) targetServices(ctx context.Context, target string) (string, en
 		return "", environment.Manifest{}, err
 	}
 	var raw string
-	if err = m.DB.QueryRowContext(ctx, "SELECT environment_json FROM challenges WHERE id=?", parent).Scan(&raw); err != nil {
+	if err = m.DB.QueryRowContext(ctx, "SELECT environment_json FROM resolved_questions WHERE id=?", parent).Scan(&raw); err != nil {
 		return "", environment.Manifest{}, err
 	}
 	var manifest environment.Manifest
@@ -80,7 +80,7 @@ func (m *Manager) reusableInstance(ctx context.Context, user, target string) (In
 	if err != nil {
 		return stopped, err
 	}
-	rows, err := m.DB.QueryContext(ctx, `SELECT r.challenge_id FROM runtime_instances r LEFT JOIN subtasks t ON t.id=r.challenge_id WHERE r.user_id=? AND COALESCE(t.challenge_id,r.challenge_id)=? AND r.challenge_id!=? AND r.state='RUNNING' AND r.expires_at>? ORDER BY r.expires_at DESC,r.id`, user, parent, target, time.Now().UnixMilli())
+	rows, err := m.DB.QueryContext(ctx, `SELECT r.challenge_id FROM runtime_instances r LEFT JOIN resolved_subtasks t ON t.id=r.challenge_id WHERE r.user_id=? AND COALESCE(t.challenge_id,r.challenge_id)=? AND r.challenge_id!=? AND r.state='RUNNING' AND r.expires_at>? ORDER BY r.expires_at DESC,r.id`, user, parent, target, time.Now().UnixMilli())
 	if err != nil {
 		return stopped, err
 	}

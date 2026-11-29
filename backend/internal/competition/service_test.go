@@ -1,6 +1,8 @@
 package competition
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -12,8 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"huashan/internal/database"
-	"huashan/internal/environment"
+	"guanlan/internal/auth"
+	"guanlan/internal/database"
+	"guanlan/internal/environment"
 )
 
 func setup(t *testing.T) (*Service, context.Context) {
@@ -70,9 +73,16 @@ func TestPublishSubmitAndImmutableContent(t *testing.T) {
 	if err != nil || len(items) != 0 {
 		t.Fatal("draft listed", err)
 	}
-	// Blank flag during editing keeps its existing digest.
+	if got := x.Questions[0].Subtasks[0].Flag; got != "flag{test}" {
+		t.Fatalf("saved flag not returned to admin: %q", got)
+	}
+	// Blank flag during editing keeps its existing value.
+	x.Questions[0].Subtasks[0].Flag = ""
 	x.Questions[0].Title = "修改题名"
 	x = saveDraft(t, s, ctx, x)
+	if got := x.Questions[0].Subtasks[0].Flag; got != "flag{test}" {
+		t.Fatalf("flag lost during edit: %q", got)
+	}
 	old := x
 	x = publish(t, s, ctx, x)
 	if _, err = s.Save(ctx, "admin", old); !errors.Is(err, ErrConflict) {
@@ -303,34 +313,37 @@ func TestRuntimeReleaseBoundToPackageEngineAndSavedContent(t *testing.T) {
 	}
 }
 
-func TestCopyQuestionPreservesFlags(t *testing.T) {
+func TestCompetitionRejectsInvalidAndDuplicateQuestionReferences(t *testing.T) {
 	s, ctx := setup(t)
-	source := saveDraft(t, s, ctx, draft())
-	q := source.Questions[0]
-	sourceID := q.ID
-	q.SourceID = q.ID
-	q.ID = ""
-	for i := range q.Subtasks {
-		q.Subtasks[i].ID = ""
+	standalone := saveDraft(t, s, ctx, draft())
+	input := draft()
+	input.Questions = []Question{{SourceID: standalone.Questions[0].ID}}
+	if _, err := s.Save(ctx, "admin", input); err == nil {
+		t.Fatal("accepted a source outside the library")
 	}
-	target := draft()
-	target.Questions = []Question{q}
-	copied := saveDraft(t, s, ctx, target)
-	if copied.Questions[0].ID == sourceID || copied.Questions[0].SourceID != "" {
-		t.Fatal("copy must have independent identity")
+
+	library := draft()
+	library.Library = true
+	library = saveDraft(t, s, ctx, library)
+	source := library.Questions[0].ID
+	input.Questions = []Question{{SourceID: source}, {SourceID: source}}
+	if _, err := s.Save(ctx, "admin", input); err == nil {
+		t.Fatal("accepted duplicate sources when creating a competition")
 	}
-	copied = publish(t, s, ctx, copied)
-	result, err := s.Submit(ctx, "alice", copied.Questions[0].Subtasks[0].ID, "flag{test}")
-	if err != nil || !result.Correct {
-		t.Fatalf("copied flag failed: %+v %v", result, err)
+	input.Questions = input.Questions[:1]
+	input = saveDraft(t, s, ctx, input)
+	input.Questions[0].SourceID = "" // Older clients may omit this field.
+	input.Questions = append(input.Questions, Question{SourceID: source})
+	if _, err := s.Save(ctx, "admin", input); err == nil {
+		t.Fatal("accepted an existing source a second time")
 	}
-	original, err := s.Get(ctx, source.ID, "admin", true)
-	if err != nil || original.Status != "DRAFT" || original.Questions[0].ID != sourceID {
-		t.Fatal("source changed", err)
+	if _, err := s.DB.Exec(`INSERT INTO challenges(id,set_id,title,description,category,difficulty,position,environment_json,source_id)
+		VALUES('duplicate',?,'','','','',1,'null',?)`, input.ID, source); err == nil {
+		t.Fatal("database accepted duplicate sources")
 	}
 }
 
-func TestQuestionLibraryIsolationAndCopy(t *testing.T) {
+func TestQuestionLibraryIsolationAndReference(t *testing.T) {
 	s, ctx := setup(t)
 	input := draft()
 	input.Library = true
@@ -354,25 +367,151 @@ func TestQuestionLibraryIsolationAndCopy(t *testing.T) {
 	if err = s.Transition(ctx, "admin", library.ID, "PUBLISHED", library.Version); err == nil {
 		t.Fatal("library published")
 	}
-	copyInput := draft()
-	q := library.Questions[0]
-	q.SourceID, q.ID = q.ID, ""
-	for i := range q.Subtasks {
-		q.Subtasks[i].ID = ""
-		q.Subtasks[i].Flag = ""
+	input = draft()
+	source := library.Questions[0].ID
+	input.Questions = []Question{{SourceID: source}}
+	competition := saveDraft(t, s, ctx, input)
+	q := competition.Questions[0]
+	if q.Subtasks[0].Flag != "flag{test}" || q.SourceID != source || q.ID == source || competition.Library {
+		t.Fatal("invalid competition reference")
 	}
-	copyInput.Questions = []Question{q}
-	copied := saveDraft(t, s, ctx, copyInput)
-	if copied.Library || copied.Questions[0].ID == library.Questions[0].ID {
-		t.Fatal("copy not independent")
+	if err := s.Delete(ctx, "admin", library.ID, library.Version); err == nil {
+		t.Fatal("deleted referenced library question")
 	}
-	if err = s.Delete(ctx, "admin", library.ID, library.Version); err != nil {
+	if err := s.Delete(ctx, "admin", competition.ID, competition.Version); err != nil {
 		t.Fatal(err)
 	}
-	copied = publish(t, s, ctx, copied)
-	result, err := s.Submit(ctx, "alice", copied.Questions[0].Subtasks[0].ID, "flag{test}")
-	if err != nil || !result.Correct {
-		t.Fatal("copied flag lost", err)
+	if err := s.Delete(ctx, "admin", library.ID, library.Version); err != nil {
+		t.Fatal("failed to delete unreferenced library question", err)
+	}
+}
+
+func TestCompetitionGradesWithCurrentLibraryFlag(t *testing.T) {
+	s, ctx := setup(t)
+	input := draft()
+	input.Library = true
+	library := saveDraft(t, s, ctx, input)
+	copyInput := func() Set {
+		q := library.Questions[0]
+		q.SourceID, q.ID = q.ID, ""
+		q.Subtasks = append([]Subtask(nil), q.Subtasks...)
+		for i := range q.Subtasks {
+			q.Subtasks[i].ID = ""
+			q.Subtasks[i].Flag = ""
+		}
+		copy := draft()
+		copy.Questions = []Question{q}
+		return copy
+	}
+	active := publish(t, s, ctx, saveDraft(t, s, ctx, copyInput()))
+	scheduledInput := copyInput()
+	scheduledInput.StartsAt = time.Now().Add(30 * time.Minute).UnixMilli()
+	scheduled := publish(t, s, ctx, saveDraft(t, s, ctx, scheduledInput))
+	pending := saveDraft(t, s, ctx, copyInput())
+	standalone := publish(t, s, ctx, saveDraft(t, s, ctx, draft()))
+	activeTask := active.Questions[0].Subtasks[0].ID
+	if result, err := s.Submit(ctx, "alice", activeTask, "flag{test}"); err != nil || !result.FirstSolve {
+		t.Fatal("initial submission failed", result, err)
+	}
+
+	library.Questions[0].Subtasks[0].Flag = "flag{updated}"
+	library = saveDraft(t, s, ctx, library)
+	if result, err := s.Submit(ctx, "bob", activeTask, "flag{test}"); err != nil || result.Correct {
+		t.Fatal("old flag still accepted", result, err)
+	}
+	if result, err := s.Submit(ctx, "bob", activeTask, "flag{updated}"); err != nil || !result.Correct || result.AwardedPoints != 100 {
+		t.Fatal("new flag rejected", result, err)
+	}
+	if _, err := s.Save(ctx, "admin", pending); !errors.Is(err, ErrConflict) {
+		t.Fatal("stale draft can overwrite synchronized flags", err)
+	}
+	for _, previous := range []Set{active, scheduled, pending, standalone} {
+		got, err := s.Get(ctx, previous.ID, "admin", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flag, version := "flag{updated}", previous.Version+1
+		if previous.ID == standalone.ID {
+			flag, version = "flag{test}", previous.Version
+		}
+		tasks := got.Questions[0].Subtasks
+		if tasks[0].Flag != flag || tasks[1].Flag != "flag{root}" || got.Version != version || got.Status != previous.Status {
+			t.Fatalf("unexpected flags, version or status for competition %s", got.ID)
+		}
+	}
+	if _, err := s.Submit(ctx, "bob", scheduled.Questions[0].Subtasks[0].ID, "flag{updated}"); !errors.Is(err, ErrClosed) {
+		t.Fatal("scheduled competition accepted an early submission", err)
+	}
+	playerView, err := s.Get(ctx, active.ID, "alice", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := playerView.Questions[0].Subtasks[0]
+	if task.Flag != "" || task.FlagConfigured || !task.Solved {
+		t.Fatal("flag exposed or existing solve changed")
+	}
+	history, err := s.History(ctx, "alice", active.ID)
+	if err != nil || len(history) != 1 || !history[0].Correct {
+		t.Fatal("prior submission changed", history, err)
+	}
+	library.Questions[0].Subtasks[0].ClearFlag = true
+	library.Questions[0].Subtasks[0].Flag = ""
+	library = saveDraft(t, s, ctx, library)
+	if result, err := s.Submit(ctx, "alice", activeTask, "flag{updated}"); err != nil || result.Correct || result.AwardedPoints != 0 {
+		t.Fatal("cleared flag was still accepted", result, err)
+	}
+}
+
+func TestCompetitionReadsCurrentQuestionAndSubtasks(t *testing.T) {
+	s, ctx := setup(t)
+	library := draft()
+	library.Library = true
+	library = saveDraft(t, s, ctx, library)
+	input := draft()
+	input.Questions = []Question{{SourceID: library.Questions[0].ID, Title: "Ignored client title"}}
+	active := publish(t, s, ctx, saveDraft(t, s, ctx, input))
+	input.Questions[0].ID = ""
+	other := publish(t, s, ctx, saveDraft(t, s, ctx, input))
+	before := active.Questions[0]
+	if result, err := s.Submit(ctx, "alice", before.Subtasks[1].ID, "flag{root}"); err != nil || !result.FirstSolve {
+		t.Fatal("initial solve failed", result, err)
+	}
+
+	q := &library.Questions[0]
+	q.Title, q.Description, q.Category, q.Difficulty = "新标题", "新题面", "新题型", "HARD"
+	q.Tags = []string{"新知识点"}
+	q.Attachments = []Attachment{{Name: "题目.txt", Data: "aGVsbG8="}}
+	q.SolutionDocument = &Attachment{Name: "solution.pdf", Data: base64.StdEncoding.EncodeToString([]byte("%PDF-1.7\nsolution"))}
+	q.Subtasks[0].Title, q.Subtasks[0].Content, q.Subtasks[0].Difficulty, q.Subtasks[0].Points = "新小题标题", "新小题内容", "EASY", 350
+	q.Subtasks[0].Attachments = []Attachment{{Name: "小题.txt", Data: "aGVsbG8="}}
+	q.Subtasks = []Subtask{{Title: "新增小题", Points: 20, Flag: "new"}, q.Subtasks[0]}
+	library = saveDraft(t, s, ctx, library)
+
+	got, err := s.Get(ctx, active.ID, "admin", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := got.Questions[0]
+	if ref.ID != before.ID || ref.Title != q.Title || ref.Description != q.Description || ref.Category != q.Category ||
+		ref.Difficulty != q.Difficulty || len(ref.Tags) != 1 || ref.Tags[0] != q.Tags[0] || len(ref.Attachments) != 1 ||
+		ref.SolutionDocument == nil || *ref.SolutionDocument != *q.SolutionDocument || len(ref.Subtasks) != 2 ||
+		ref.Subtasks[0].Title != "新增小题" || ref.Subtasks[1].ID != before.Subtasks[0].ID ||
+		ref.Subtasks[1].Content != "新小题内容" || ref.Subtasks[1].Difficulty != "EASY" || len(ref.Subtasks[1].Attachments) != 1 {
+		t.Fatalf("competition did not resolve current question: %+v", ref)
+	}
+	if _, err = s.Submit(ctx, "alice", before.Subtasks[1].ID, "flag{root}"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("removed task accepted a submission", err)
+	}
+	if result, err := s.Submit(ctx, "alice", ref.Subtasks[1].ID, "flag{test}"); err != nil || result.AwardedPoints != 350 {
+		t.Fatal("grading did not use current points", result, err)
+	}
+	otherView, err := s.Get(ctx, other.ID, "alice", false)
+	if err != nil || otherView.Questions[0].Subtasks[1].Solved || otherView.Questions[0].Subtasks[1].ID == ref.Subtasks[1].ID {
+		t.Fatal("competitions share solve status", err)
+	}
+	ranks, err := s.Leaderboard(ctx, active.ID, true)
+	if err != nil || len(ranks) != 1 || ranks[0].Solved != 2 {
+		t.Fatal("removed task lost its recorded score", ranks, err)
 	}
 }
 
@@ -617,7 +756,7 @@ func TestChooseQuestionsAfterTakeDownPreservesScores(t *testing.T) {
 	}
 }
 
-func TestLibraryBindingChangesSyncCompetitionCopies(t *testing.T) {
+func TestCompetitionUsesCurrentLibraryPackageAndBindings(t *testing.T) {
 	s, ctx := setup(t)
 	source := draft()
 	source.Library = true
@@ -662,6 +801,18 @@ func TestLibraryBindingChangesSyncCompetitionCopies(t *testing.T) {
 	if err != nil || len(got.Questions[0].Subtasks[0].ServiceKeys) != 1 {
 		t.Fatal("binding restore not synchronized", err)
 	}
+	if _, err := s.DB.Exec(`INSERT INTO runtime_verifications(challenge_id,package_sha256,environment_json,engine_id,verified_at)
+		SELECT id,package_sha256,environment_json,'engine',0 FROM resolved_questions WHERE id=?`, got.Questions[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AttachPackage(ctx, "admin", source.ID, source.Questions[0].ID, source.Version, manifest, "replacement.tar", "replacement"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.Get(ctx, competition.ID, "admin", true)
+	if err != nil || got.Questions[0].PackageSHA256 != "replacement" || got.Questions[0].RuntimeReady {
+		t.Fatal("competition retained an old package or verification", err)
+	}
+
 }
 
 func TestSolutionDocumentPersistenceAndPrivacy(t *testing.T) {
@@ -693,5 +844,73 @@ func TestSolutionDocumentPersistenceAndPrivacy(t *testing.T) {
 	z = saveDraft(t, s, ctx, z)
 	if z.Questions[0].SolutionDocument != nil {
 		t.Fatal("solution document not removed")
+	}
+}
+
+func TestDOCXSolutionDocument(t *testing.T) {
+	s, ctx := setup(t)
+	var data bytes.Buffer
+	archive := zip.NewWriter(&data)
+	for name, content := range map[string]string{
+		"[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`,
+		"_rels/.rels":         `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`,
+		"word/document.xml":   `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>`,
+	} {
+		file, err := archive.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	x := draft()
+	doc := &Attachment{Name: "解题文档.DOCX", Data: base64.StdEncoding.EncodeToString(data.Bytes())}
+	x.Questions[0].SolutionDocument = doc
+	x = saveDraft(t, s, ctx, x)
+	if got := x.Questions[0].SolutionDocument; got == nil || *got != *doc {
+		t.Fatal("DOCX solution document not persisted", got)
+	}
+	x.Questions[0].SolutionDocument = &Attachment{Name: "fake.docx", Data: base64.StdEncoding.EncodeToString([]byte("PK\x03\x04"))}
+	if _, err := s.Save(ctx, "admin", x); err == nil {
+		t.Fatal("invalid DOCX accepted")
+	}
+}
+
+func TestTesterCompetitionStatistics(t *testing.T) {
+	s, ctx := setup(t)
+	accounts := auth.New(s.DB)
+	tester, err := accounts.CreateUser(ctx, "admin", "tester", "Tester", "test-password-123", "TESTER", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := publish(t, s, ctx, saveDraft(t, s, ctx, draft()))
+	subtask := set.Questions[0].Subtasks[0]
+	for _, user := range []string{tester.ID, "alice", "bob"} {
+		result, err := s.Submit(ctx, user, subtask.ID, subtask.Flag)
+		if err != nil || !result.Correct {
+			t.Fatalf("submit %s: %+v, %v", user, result, err)
+		}
+	}
+	if err := accounts.SetRole(ctx, "admin", "bob", "TESTER"); err != nil {
+		t.Fatal(err)
+	}
+	for _, admin := range []bool{true, false} {
+		ranks, err := s.Leaderboard(ctx, set.ID, admin)
+		if err != nil || len(ranks) != 1 || ranks[0].UserID != "alice" || ranks[0].Points != subtask.Points {
+			t.Fatalf("leaderboard: %+v, %v", ranks, err)
+		}
+	}
+	scores, err := s.SolveStatistics(ctx, set.ID)
+	if err != nil || len(scores) != 1 || scores[0].UserID != "alice" || scores[0].Points != subtask.Points {
+		t.Fatalf("solve statistics: %+v, %v", scores, err)
+	}
+	history, err := s.History(ctx, tester.ID, set.ID)
+	if err != nil || len(history) != 1 || !history[0].Correct {
+		t.Fatalf("tester history: %+v, %v", history, err)
 	}
 }

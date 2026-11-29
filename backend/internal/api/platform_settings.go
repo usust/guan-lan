@@ -22,8 +22,16 @@ type platformSettings struct {
 	Icon        string `json:"icon"`
 }
 
+const defaultPlatformName = "观澜"
+const defaultPlatformSlogan = "观水有术，必观其澜。"
+
+type platformSettingsFile struct {
+	platformSettings
+	Version int `json:"version"`
+}
+
 func (s *Server) readPlatformSettings() (platformSettings, error) {
-	settings := platformSettings{Name: "华山平台", Description: "竞赛与训练"}
+	settings := platformSettings{Name: defaultPlatformName, Description: defaultPlatformSlogan}
 	path := filepath.Join(s.root.Path, "config", "platform.json")
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
@@ -39,8 +47,20 @@ func (s *Server) readPlatformSettings() (platformSettings, error) {
 	if err != nil {
 		return settings, err
 	}
-	err = json.Unmarshal(data, &settings)
-	return settings, err
+	file := platformSettingsFile{platformSettings: settings}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return settings, err
+	}
+	// Earlier versions also saved the defaults when an administrator only changed the icon.
+	if file.Version == 0 {
+		if file.Name == "华山平台" {
+			file.Name = defaultPlatformName
+		}
+		if file.Description == "竞赛与训练" {
+			file.Description = defaultPlatformSlogan
+		}
+	}
+	return file.platformSettings, nil
 }
 func (s *Server) publicPlatformSettings(c *gin.Context) {
 	s.settingsMu.Lock()
@@ -79,7 +99,7 @@ func (s *Server) savePlatformSettings(c *gin.Context) {
 	input.Name = strings.TrimSpace(input.Name)
 	input.Description = strings.TrimSpace(input.Description)
 	if input.Name == "" || utf8.RuneCountInString(input.Name) > 64 || utf8.RuneCountInString(input.Description) > 200 {
-		fail(c, 400, "INVALID_INPUT", "平台名称须为1–64个字符，平台简介不超过200个字符")
+		fail(c, 400, "INVALID_INPUT", "平台名称须为1–64个字符，平台标语不超过200个字符")
 		return
 	}
 	if input.Icon != "" {
@@ -97,7 +117,7 @@ func (s *Server) savePlatformSettings(c *gin.Context) {
 	}
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	data, err := json.MarshalIndent(input, "", "  ")
+	data, err := json.MarshalIndent(platformSettingsFile{platformSettings: input, Version: 1}, "", "  ")
 	if err != nil {
 		handleError(c, err)
 		return

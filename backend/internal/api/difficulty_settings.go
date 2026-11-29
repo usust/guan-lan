@@ -1,10 +1,10 @@
 package api
 
 import (
-	"encoding/json"
-	"os"
-	"path/filepath"
-	"sort"
+	"context"
+	"database/sql"
+	"maps"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -13,165 +13,101 @@ import (
 
 type difficultySettings map[string]string
 
-// Import names saved by the original three-level settings once.
-func (s *Server) importDifficultySettings() error {
-	tx, err := s.auth.DB.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var imported int
-	if err = tx.QueryRow("SELECT count(*) FROM metadata WHERE key='difficulty_settings_imported'").Scan(&imported); err != nil {
-		return err
-	}
-	if imported != 0 {
-		return nil
-	}
-	data, err := os.ReadFile(filepath.Join(s.root.Path, "config", "difficulties.json"))
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err == nil {
-		var old difficultySettings
-		if err = json.Unmarshal(data, &old); err != nil {
-			return err
-		}
-		for _, code := range []string{"EASY", "MEDIUM", "HARD"} {
-			if name := old[code]; name != "" {
-				if _, err = tx.Exec("UPDATE difficulties SET name=? WHERE code=?", name, code); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if _, err = tx.Exec("INSERT INTO metadata(key,value) VALUES('difficulty_settings_imported','1')"); err != nil {
-		return err
-	}
-	return tx.Commit()
+type difficultyScale struct {
+	Settings difficultySettings `json:"settings"`
+	Order    []string           `json:"order"`
+	Legacy   difficultySettings `json:"legacy,omitempty"`
 }
 
-func (s *Server) readDifficultySettings() (difficultySettings, error) {
-	if err := s.importDifficultySettings(); err != nil {
-		return nil, err
-	}
-	rows, err := s.auth.DB.Query("SELECT code,name FROM difficulties ORDER BY position,code")
+func readDifficultyScale(ctx context.Context, query func(context.Context, string, ...any) (*sql.Rows, error)) (difficultyScale, error) {
+	scale := difficultyScale{Settings: difficultySettings{}, Legacy: difficultySettings{}}
+	rows, err := query(ctx, "SELECT code,name,position FROM difficulty_catalog ORDER BY position,code")
 	if err != nil {
-		return nil, err
+		return scale, err
 	}
 	defer rows.Close()
-	settings := difficultySettings{}
 	for rows.Next() {
 		var code, name string
-		if err = rows.Scan(&code, &name); err != nil {
-			return nil, err
+		var position sql.NullInt64
+		if err := rows.Scan(&code, &name, &position); err != nil {
+			return scale, err
 		}
-		settings[code] = name
+		if !position.Valid {
+			scale.Legacy[code] = name
+			continue
+		}
+		scale.Settings[code] = name
+		scale.Order = append(scale.Order, code)
 	}
-	return settings, rows.Err()
+	return scale, rows.Err()
 }
+
 func (s *Server) difficultySettings(c *gin.Context) {
-	s.settingsMu.Lock()
-	defer s.settingsMu.Unlock()
-	settings, err := s.readDifficultySettings()
+	scale, err := readDifficultyScale(c.Request.Context(), s.auth.DB.QueryContext)
 	if err != nil {
 		handleError(c, err)
 		return
 	}
-	ok(c, 200, settings)
+	if c.Query("ordered") == "1" {
+		ok(c, 200, scale)
+		return
+	}
+	ok(c, 200, scale.Settings)
 }
+
 func (s *Server) saveDifficultySettings(c *gin.Context) {
-	var input difficultySettings
-	if c.ShouldBindJSON(&input) != nil || len(input) < 1 || len(input) > 50 {
-		fail(c, 400, "INVALID_INPUT", "请保留1至50个难度")
+	var update struct {
+		difficultyScale
+		Previous *difficultyScale `json:"previous"`
+	}
+	ordered := c.Query("ordered") == "1"
+	if ordered {
+		if c.ShouldBindJSON(&update) != nil || update.Previous == nil {
+			fail(c, 400, "INVALID_INPUT", "等级设置无效")
+			return
+		}
+	} else if c.ShouldBindJSON(&update.Settings) != nil {
+		fail(c, 400, "INVALID_INPUT", "等级设置无效")
+		return
+	}
+	ctx := c.Request.Context()
+	tx, err := s.auth.DB.BeginTx(ctx, nil)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+	defer tx.Rollback()
+	current, err := readDifficultyScale(ctx, tx.QueryContext)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+	if ordered && (!maps.Equal(current.Settings, update.Previous.Settings) || !slices.Equal(current.Order, update.Previous.Order)) {
+		fail(c, 409, "DIFFICULTY_CONFLICT", "难度名称已更新，请刷新后重试")
+		return
+	}
+	if len(update.Settings) != len(current.Order) || (ordered && !slices.Equal(update.Order, current.Order)) {
+		fail(c, 400, "FIXED_LEVELS", "难度等级固定为 1 至 9 级")
 		return
 	}
 	seen := map[string]bool{}
-	for code, name := range input {
-		name = strings.TrimSpace(name)
-		validCode := len(code) > 0 && len(code) <= 64
-		for _, ch := range code {
-			if !(ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_') {
-				validCode = false
-			}
-		}
+	for _, code := range current.Order {
+		name := strings.TrimSpace(update.Settings[code])
 		key := strings.ToLower(name)
-		if !validCode || name == "" || utf8.RuneCountInString(name) > 16 || strings.ContainsAny(name, "\r\n\t") || seen[key] {
-			fail(c, 400, "INVALID_INPUT", "难度名称须为1至16个字符且不能重复，难度标识无效")
+		if name == "" || seen[key] || utf8.RuneCountInString(name) > 16 || strings.ContainsAny(name, "\n\r\t") {
+			fail(c, 400, "INVALID_INPUT", "难度名称须为 1 至 16 个字符且不能重复")
 			return
 		}
 		seen[key] = true
-		input[code] = name
+		update.Settings[code] = name
 	}
-	s.settingsMu.Lock()
-	defer s.settingsMu.Unlock()
-	if err := s.importDifficultySettings(); err != nil {
+	// Replace the names atomically, including swaps, without reassigning manifest IDs.
+	if _, err = tx.ExecContext(ctx, "DELETE FROM difficulties"); err != nil {
 		handleError(c, err)
 		return
 	}
-	tx, err := s.auth.DB.BeginTx(c.Request.Context(), nil)
-	if err != nil {
-		handleError(c, err)
-		return
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(c.Request.Context(), "SELECT code FROM difficulties")
-	if err != nil {
-		handleError(c, err)
-		return
-	}
-	var removed []string
-	for rows.Next() {
-		var code string
-		if err = rows.Scan(&code); err != nil {
-			rows.Close()
-			handleError(c, err)
-			return
-		}
-		if _, keep := input[code]; !keep {
-			removed = append(removed, code)
-		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		handleError(c, err)
-		return
-	}
-	for _, code := range removed {
-		var count int
-		if err = tx.QueryRowContext(c.Request.Context(), "SELECT count(*) FROM challenges WHERE difficulty=?", code).Scan(&count); err != nil {
-			handleError(c, err)
-			return
-		}
-		if count > 0 {
-			fail(c, 409, "DIFFICULTY_IN_USE", "该难度仍被题目使用，请先修改关联题目的难度")
-			return
-		}
-	}
-	// Replace names together so swapping two labels is valid.
-	if _, err = tx.ExecContext(c.Request.Context(), "DELETE FROM difficulties"); err != nil {
-		handleError(c, err)
-		return
-	}
-	codes := make([]string, 0, len(input))
-	for code := range input {
-		codes = append(codes, code)
-	}
-	sort.Strings(codes)
-	defaults := map[string]int{"EASY": 0, "MEDIUM": 1, "HARD": 2}
-	sort.SliceStable(codes, func(i, j int) bool {
-		a, ok := defaults[codes[i]]
-		if !ok {
-			a = 3
-		}
-		b, ok := defaults[codes[j]]
-		if !ok {
-			b = 3
-		}
-		return a < b
-	})
-	for i, code := range codes {
-		if _, err = tx.ExecContext(c.Request.Context(), "INSERT INTO difficulties(code,name,position) VALUES(?,?,?)", code, input[code], i); err != nil {
+	for i, code := range current.Order {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO difficulties(code,name,position) VALUES(?,?,?)", code, update.Settings[code], i); err != nil {
 			handleError(c, err)
 			return
 		}
@@ -180,5 +116,10 @@ func (s *Server) saveDifficultySettings(c *gin.Context) {
 		handleError(c, err)
 		return
 	}
-	ok(c, 200, input)
+	current.Settings = update.Settings
+	if ordered {
+		ok(c, 200, current)
+		return
+	}
+	ok(c, 200, current.Settings)
 }

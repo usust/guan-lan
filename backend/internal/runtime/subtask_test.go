@@ -1,7 +1,7 @@
 package runtime
 
 import (
-	"huashan/internal/environment"
+	"guanlan/internal/environment"
 	"testing"
 )
 

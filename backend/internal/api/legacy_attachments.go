@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"huashan/internal/competition"
+	"guanlan/internal/competition"
 )
 
 // Convert legacy inline files before returning a set. Persist the references so
@@ -23,9 +23,10 @@ func (s *Server) migrateLegacyAttachments(ctx context.Context, set, owner string
 	lock := s.attachmentLock("legacy-attachments")
 	lock.Lock()
 	defer lock.Unlock()
+	const questionIDs = "SELECT COALESCE(source_id,id) FROM resolved_questions WHERE set_id=?"
 	for _, spec := range []struct{ table, key, scope string }{
-		{"challenges", "id", "set_id=?"},
-		{"subtask_resources", "subtask_id", "subtask_id IN (SELECT t.id FROM subtasks t JOIN challenges c ON c.id=t.challenge_id WHERE c.set_id=?)"},
+		{"challenges", "id", "id IN (" + questionIDs + ")"},
+		{"subtask_resources", "subtask_id", "subtask_id IN (SELECT id FROM subtasks WHERE challenge_id IN (" + questionIDs + "))"},
 	} {
 		for {
 			var id, raw string

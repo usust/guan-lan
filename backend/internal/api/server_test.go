@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"huashan/internal/auth"
-	"huashan/internal/database"
-	"huashan/internal/storage"
+	"guanlan/internal/auth"
+	"guanlan/internal/database"
+	"guanlan/internal/storage"
 )
 
 func TestAuthenticationAndUsers(t *testing.T) {

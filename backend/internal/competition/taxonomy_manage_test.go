@@ -62,9 +62,6 @@ func TestTagMaintenanceAndDeduplication(t *testing.T) {
 	if _, err := s.ChangeTaxonomy(ctx, "admin", "tag", TaxonomyChange{Source: "JWT", Target: "不存在", Mode: "merge"}); err == nil {
 		t.Fatal("merged into nonexistent tag")
 	}
-	if err := s.LinkKnowledgeTypes(ctx, "admin", "令牌伪造", []string{"WEB"}); err != nil {
-		t.Fatal(err)
-	}
 	n, err := s.ChangeTaxonomy(ctx, "admin", "tag", TaxonomyChange{Source: "jwt", Target: "令牌伪造", Mode: "merge"})
 	if err != nil || n != 2 {
 		t.Fatal(n, err)

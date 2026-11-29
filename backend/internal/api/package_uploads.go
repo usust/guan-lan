@@ -18,9 +18,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"huashan/internal/auth"
-	"huashan/internal/environment"
-	"huashan/internal/storage"
+	"guanlan/internal/auth"
+	"guanlan/internal/environment"
+	"guanlan/internal/storage"
 )
 
 // This is a per-request bound, not a package size limit.
@@ -391,75 +391,12 @@ func (s *Server) validatePackageUpload(u *packageUpload, owner string) error {
 		return fmt.Errorf("上传文件长度不一致")
 	}
 	defer f.Close()
-	source := s.uploadFile(u.ID)
-	// Detect compression by content; file extensions are only a UI convenience.
-	var magic [2]byte
-	n, _ := f.ReadAt(magic[:], 0)
-	if n == 2 && magic == [2]byte{0x1f, 0x8b} {
-		expanded, expandErr := s.expandPackageGzip(f)
-		if expandErr != nil {
-			return expandErr
-		}
-		defer expanded.Close()
-		defer os.Remove(expanded.Name())
-		f = expanded
-		source = expanded.Name()
-	}
-	stat, err = f.Stat()
+	name := u.ID + ".tar"
+	manifest, digest, err := s.preparePackageFile(f, u.Name, filepath.Join(s.root.Path, "uploads/packages", name))
 	if err != nil {
 		return err
-	}
-	hash := sha256.New()
-	manifest, err := environment.Inspect(io.TeeReader(f, hash))
-	if err != nil {
-		// A Docker-save TAR has no platform manifest. Wrap it without changing
-		// the resumable source, so interruption and retries remain safe.
-		if err = storage.CheckDiskBudget(s.root.Path, uint64(stat.Size())+(1<<20), s.config.MinFreeBytes); err != nil {
-			return fmt.Errorf("转换 Docker 镜像所需磁盘空间不足: %w", err)
-		}
-		converted, createErr := os.CreateTemp(filepath.Join(s.root.Path, "temp"), "docker-package-*")
-		if createErr != nil {
-			return createErr
-		}
-		defer os.Remove(converted.Name())
-		err = environment.WrapDockerArchive(f, converted)
-		closeErr := converted.Close()
-		if err != nil {
-			return fmt.Errorf("环境包校验失败：%w", err)
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		normalized, openErr := os.Open(converted.Name())
-		if openErr != nil {
-			return openErr
-		}
-		hash.Reset()
-		manifest, err = environment.Inspect(io.TeeReader(normalized, hash))
-		normalized.Close()
-		if err != nil {
-			return fmt.Errorf("转换后的环境包校验失败：%w", err)
-		}
-		source = converted.Name()
-	}
-	for i := range manifest.Images {
-		manifest.Images[i].SourceFile = u.Name
 	}
 	token := auth.RandomToken()
-	name := u.ID + ".tar"
-	target := filepath.Join(s.root.Path, "uploads/packages", name)
-	// Retain the source link until commit, so an interrupted finalization is retryable.
-	if err = os.Link(source, target); os.IsExist(err) {
-		// Replace a file left by an interrupted transaction with this attempt.
-		if err = os.Remove(target); err == nil {
-			err = os.Link(source, target)
-		}
-	}
-	if err != nil {
-		return err
-	}
-	digest := fmt.Sprintf("%x", hash.Sum(nil))
-	manifest.AssignServiceIDs(digest)
 	env, _ := json.Marshal(manifest)
 	result, _ := json.Marshal(gin.H{"package_token": token, "environment": manifest, "package_sha256": digest})
 	tx, err := s.auth.DB.BeginTx(context.Background(), nil)
@@ -481,4 +418,75 @@ func (s *Server) validatePackageUpload(u *packageUpload, owner string) error {
 	}
 	_ = os.Remove(s.uploadFile(u.ID))
 	return nil
+}
+
+// Normalize an uploaded TAR or Docker-save image and retain the validated package.
+func (s *Server) preparePackageFile(f *os.File, filename, target string) (*environment.Manifest, string, error) {
+	source := f.Name()
+	// Detect compression by content; file extensions are only a UI convenience.
+	var magic [2]byte
+	n, _ := f.ReadAt(magic[:], 0)
+	if n == 2 && magic == [2]byte{0x1f, 0x8b} {
+		expanded, expandErr := s.expandPackageGzip(f)
+		if expandErr != nil {
+			return nil, "", expandErr
+		}
+		defer expanded.Close()
+		defer os.Remove(expanded.Name())
+		f = expanded
+		source = expanded.Name()
+	}
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	hash := sha256.New()
+	manifest, err := environment.Inspect(io.TeeReader(f, hash))
+	if err != nil {
+		// A Docker-save TAR has no platform manifest. Wrap it without changing
+		// the resumable source, so interruption and retries remain safe.
+		if err = storage.CheckDiskBudget(s.root.Path, uint64(stat.Size())+(1<<20), s.config.MinFreeBytes); err != nil {
+			return nil, "", fmt.Errorf("转换 Docker 镜像所需磁盘空间不足: %w", err)
+		}
+		converted, createErr := os.CreateTemp(filepath.Join(s.root.Path, "temp"), "docker-package-*")
+		if createErr != nil {
+			return nil, "", createErr
+		}
+		defer os.Remove(converted.Name())
+		err = environment.WrapDockerArchive(f, converted)
+		closeErr := converted.Close()
+		if err != nil {
+			return nil, "", fmt.Errorf("环境包校验失败：%w", err)
+		}
+		if closeErr != nil {
+			return nil, "", closeErr
+		}
+		normalized, openErr := os.Open(converted.Name())
+		if openErr != nil {
+			return nil, "", openErr
+		}
+		hash.Reset()
+		manifest, err = environment.Inspect(io.TeeReader(normalized, hash))
+		normalized.Close()
+		if err != nil {
+			return nil, "", fmt.Errorf("转换后的环境包校验失败：%w", err)
+		}
+		source = converted.Name()
+	}
+	for i := range manifest.Images {
+		manifest.Images[i].SourceFile = filename
+	}
+	// Retain the source link until commit, so an interrupted finalization is retryable.
+	if err = os.Link(source, target); os.IsExist(err) {
+		// Replace a file left by an interrupted transaction with this attempt.
+		if err = os.Remove(target); err == nil {
+			err = os.Link(source, target)
+		}
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	digest := fmt.Sprintf("%x", hash.Sum(nil))
+	manifest.AssignServiceIDs(digest)
+	return &manifest, digest, nil
 }

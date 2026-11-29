@@ -1,0 +1,41 @@
+# 在「添加赛题」右侧的 ⋮ 菜单选择「导入 YAML」载入本文件，或将 info.yaml 与引用文件一起打包后选择「从 ZIP 导入」。
+schema_version: 2
+# 赛题编号由系统生成。子题分值在创建竞赛时设置。
+
+general:
+  name: "赛题名称示例" # 必填，请替换为实际名称。
+  note: ""
+  category: null # 填写已有题型的完整路径，如 AI安全/Agent，也可填写题型名称。
+  difficulty: 2 # 填写 1–9 级，2=简单、5=中等、8=困难，各有上下一级。未设置填 null。
+  author: null
+  tags: []
+  version: "1.0.0"
+  version_description: ""
+  background_description: |-
+    在这里填写背景描述。
+  scenario_description: |-
+    在这里填写场景描述。
+
+storage:
+  locations: [] # 可填写资料存放路径或地址。
+
+# 附件、容器、题解和测试文件使用相对于 YAML 所在目录的路径。
+attachments: [] # 示例 ["attachments/readme.txt"]
+containers: []
+
+# 有多道子题时复制下面的条目，确保子题编号唯一。无子题可填写 problems: []。
+problems:
+  - id: "001"
+    name: "子题名称示例"
+    description: |-
+      在这里填写子题描述。
+    difficulty: null # 填写 1–9 级，或保留 null。
+    knowledge_points: [] # 填写系统中已有的知识点名称，赛题会自动汇总。
+    attachments: []
+    containers: []
+    answer: ""
+
+writeup:
+  file: "" # 示例 "wp.docx"
+  test_files: []
+  note: ""

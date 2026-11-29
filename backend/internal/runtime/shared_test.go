@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"huashan/internal/database"
-	"huashan/internal/environment"
+	"guanlan/internal/database"
+	"guanlan/internal/environment"
 )
 
 type sharedFixture struct {
@@ -36,8 +36,8 @@ func newSharedFixture(t *testing.T) *sharedFixture {
 			t.Fatal(err)
 		}
 	}
-	exec(`INSERT INTO users VALUES('alice','alice','Alice','hash','PLAYER','ACTIVE',0)`)
-	exec(`INSERT INTO users VALUES('bob','bob','Bob','hash','PLAYER','ACTIVE',0)`)
+	exec(`INSERT INTO users VALUES('alice','alice','Alice','flag{fixture}','PLAYER','ACTIVE',0)`)
+	exec(`INSERT INTO users VALUES('bob','bob','Bob','flag{fixture}','PLAYER','ACTIVE',0)`)
 	expires := time.Now().Add(30 * time.Minute).UnixMilli()
 	exec(`INSERT INTO challenge_sets(id,title,description,status,starts_at,ends_at,version,created_at,updated_at) VALUES('set','test','','PUBLISHED',0,?,1,0,0)`, time.Now().Add(2*time.Hour).UnixMilli())
 	manifest := environment.Manifest{FormatVersion: 1, Version: "1", Architecture: "amd64", Images: []environment.Image{{Key: "image", File: "images/image.tar", SHA256: strings.Repeat("a", 64)}}, Services: []environment.Service{
@@ -54,7 +54,7 @@ func newSharedFixture(t *testing.T) *sharedFixture {
 		{"a", "parent", `["web"]`}, {"b", "parent", `["web"]`}, {"multi", "parent", `["web","other"]`}, {"other", "parent", `["other"]`},
 		{"foreign", "different", `["web"]`}, {"app", "parent", `["app"]`}, {"db", "parent", `["db"]`},
 	} {
-		exec(`INSERT INTO subtasks(id,challenge_id,title,content,points,service_key,flag_hash,position) VALUES(?,?,?,'',100,'','hash',0)`, sub.id, sub.parent, sub.id)
+		exec(`INSERT INTO subtasks(id,challenge_id,title,content,points,service_key,flag_text,position) VALUES(?,?,?,'',100,'','flag{fixture}',0)`, sub.id, sub.parent, sub.id)
 		exec(`INSERT INTO subtask_resources VALUES(?,'[]',?)`, sub.id, sub.keys)
 	}
 	exec(`INSERT INTO runtime_instances VALUES('old','alice','a','RUNNING',?,?)`, `[{"service":"web","port":53,"protocol":"udp","address":"play.test:30001"}]`, expires)
@@ -274,5 +274,29 @@ func TestPartialOverlapStartsEntireNewGroup(t *testing.T) {
 	again, err := m.Start(ctx, "alice", "multi")
 	if err != nil || again.ID != x.ID || len(f.created) != 2 {
 		t.Fatalf("repeat created more containers: %+v %v", again, err)
+	}
+}
+
+func TestResetInstanceKindCleansOnlyRelatedRuntime(t *testing.T) {
+	f := newSharedFixture(t)
+	db := f.manager.DB
+	if _, err := db.Exec(`INSERT INTO challenge_sets VALUES('keep','kept','','DRAFT',1,2,1,0,0);
+  INSERT INTO question_library VALUES('keep');
+ INSERT INTO challenges(id,set_id,title,description,category,difficulty,position,environment_json) VALUES('kept','keep','kept','','','',0,'null');
+  INSERT INTO runtime_instances VALUES('unrelated','alice','kept','RUNNING','[]',0);
+  INSERT INTO runtime_bindings VALUES('alice','b','old')`); err != nil {
+		t.Fatal(err)
+	}
+	cleared := false
+	if err := f.manager.ResetInstanceKind(context.Background(), "competition", func() error { cleared = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	var remaining string
+	var bindings int
+	if err := db.QueryRow(`SELECT group_concat(id) FROM runtime_instances`).Scan(&remaining); err != nil || remaining != "unrelated" || !cleared {
+		t.Fatal(remaining, cleared, err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM runtime_bindings`).Scan(&bindings); err != nil || bindings != 0 {
+		t.Fatal(bindings, err)
 	}
 }

@@ -12,8 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"huashan/internal/environment"
-	"huashan/internal/storage"
+	"guanlan/internal/environment"
+	"guanlan/internal/storage"
 )
 
 // Import checks the stored package again, replaces repository tags, and

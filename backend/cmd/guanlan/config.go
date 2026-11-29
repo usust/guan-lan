@@ -3,7 +3,7 @@ package main
 import (
 	"bufio"
 	"fmt"
-	dockerruntime "huashan/internal/runtime"
+	dockerruntime "guanlan/internal/runtime"
 	"net"
 	"os"
 	"path/filepath"
@@ -51,7 +51,7 @@ func readConfig(path string) (config, error) {
 		if text == "" || strings.HasPrefix(text, "#") || strings.HasPrefix(text, ";") {
 			continue
 		}
-		if text == "[huashan]" {
+		if text == "[guanlan]" || text == "[huashan]" {
 			continue
 		}
 		key, value, ok := strings.Cut(text, "=")
@@ -137,22 +137,33 @@ func validRuntimePublicHost(host string) bool {
 }
 
 func defaultConfigPaths(fields map[string]bool, cfg *config) error {
-	if password := os.Getenv("HUASHAN_ADMIN_PASSWORD"); password != "" {
+	password := os.Getenv("GUANLAN_ADMIN_PASSWORD")
+	if password == "" {
+		password = os.Getenv("HUASHAN_ADMIN_PASSWORD")
+	}
+	if password != "" {
 		cfg.Password = password
 	}
-	if root := os.Getenv("HUASHAN_ROOT"); root != "" {
+	rootKey := "GUANLAN_ROOT"
+	if os.Getenv(rootKey) == "" {
+		rootKey = "HUASHAN_ROOT"
+	}
+	if root := os.Getenv(rootKey); root != "" {
 		if fields["root"] && cfg.Root != "" && filepath.Clean(cfg.Root) != filepath.Clean(root) {
-			return fmt.Errorf("HUASHAN_ROOT conflicts with configured root; remove or align the INI root before switching data directories")
+			return fmt.Errorf("%s conflicts with configured root; remove or align the INI root before switching data directories", rootKey)
 		}
 		cfg.Root = root
-	} else if _, exists := fields["root"]; !exists {
-		cfg.Root = os.Getenv("HUASHAN_ROOT")
-		if cfg.Root == "" {
-			dir, err := os.UserConfigDir()
-			if err != nil {
-				return err
-			}
-			cfg.Root = filepath.Join(dir, "Huashan")
+	} else if !fields["root"] {
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			return err
+		}
+		cfg.Root = filepath.Join(dir, "Guanlan")
+		legacyRoot := filepath.Join(dir, "Huashan")
+		if _, err := os.Lstat(filepath.Join(legacyRoot, ".huashan-root.json")); err == nil {
+			cfg.Root = legacyRoot
+		} else if !os.IsNotExist(err) {
+			return err
 		}
 	}
 	if _, exists := fields["docker_endpoint"]; !exists {

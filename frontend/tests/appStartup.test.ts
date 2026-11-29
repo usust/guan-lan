@@ -16,6 +16,6 @@ it('renders the app on startup with immediate platform title watching enabled', 
   vi.stubGlobal('document', pageDocument)
   const html = await renderToString(createSSRApp(App).use(createPinia()))
   expect(html).toContain('正在验证登录状态')
-  expect(html).toContain('华山平台')
-  expect(pageDocument.title).toBe('登录 · 华山平台')
+  expect(html).toContain('观澜')
+  expect(pageDocument.title).toBe('登录 · 观澜')
 })

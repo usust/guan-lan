@@ -2,6 +2,7 @@ package api
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -18,11 +19,11 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
-	"huashan/internal/auth"
-	"huashan/internal/competition"
-	"huashan/internal/database"
-	"huashan/internal/environment"
-	"huashan/internal/storage"
+	"guanlan/internal/auth"
+	"guanlan/internal/competition"
+	"guanlan/internal/database"
+	"guanlan/internal/environment"
+	"guanlan/internal/storage"
 )
 
 func TestCompetitionHTTPWorkflow(t *testing.T) {
@@ -98,6 +99,211 @@ func TestCompetitionHTTPWorkflow(t *testing.T) {
 	if w := call("GET", "/admin/question-types", nil, admin, "", nil); w.Code != 200 || !strings.Contains(w.Body.String(), "WEB") {
 		t.Fatal(w.Code, w.Body.String())
 	}
+
+	resources := "/admin/question-resources"
+	resourceBody := []byte(`{"title":"资源登记","version_label":"训练版 rc.2","locations":["/archives/pwn.zip","https://example.org/pwn.zip"],"category":"PWN","difficulty":"EASY"}`)
+	if w := call("POST", resources, resourceBody, player, playerCSRF, nil); w.Code != 403 {
+		t.Fatal("player created catalog resource", w.Code, w.Body.String())
+	}
+	createdResource := call("POST", resources, resourceBody, admin, adminCSRF, nil)
+	var resourceEnvelope struct {
+		Data competition.QuestionResource
+	}
+	if err := json.Unmarshal(createdResource.Body.Bytes(), &resourceEnvelope); createdResource.Code != 201 || err != nil ||
+		resourceEnvelope.Data.Number != "Q-000001" || resourceEnvelope.Data.VersionLabel != "训练版 rc.2" || len(resourceEnvelope.Data.Locations) != 2 {
+		t.Fatal("resource creation", createdResource.Code, createdResource.Body.String(), err)
+	}
+	resourcePath := resources + "/" + resourceEnvelope.Data.ID
+	if w := call("DELETE", resourcePath, []byte(`{"version":1}`), admin, adminCSRF, nil); w.Code != 200 {
+		t.Fatal("resource deletion", w.Code, w.Body.String())
+	}
+	if w := call("GET", resourcePath, nil, admin, "", nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"action":"DELETE"`) {
+		t.Fatal("deleted resource history", w.Code, w.Body.String())
+	}
+	if w := call("POST", resources, []byte(`{"title":" "}`), admin, adminCSRF, nil); w.Code != 400 {
+		t.Fatal("blank resource title", w.Code, w.Body.String())
+	}
+	titleOnly := call("POST", resources, []byte(`{"title":"只填写题名"}`), admin, adminCSRF, nil)
+	if titleOnly.Code != 201 || !strings.Contains(titleOnly.Body.String(), `"locations":[]`) {
+		t.Fatal("title-only resource creation", titleOnly.Code, titleOnly.Body.String())
+	}
+
+	t.Run("question resource manifest", func(t *testing.T) {
+		const path = "/admin/question-resources"
+		const file = "schema_version: 1\ngeneral: {name: Demo, difficulty: 1}\nproblems: [{id: '001', name: One, answer: PRIVATE-ANSWER}]\nwriteup: {file: private-wp.docx}"
+		request := func(method, route string, body []byte, cookie *http.Cookie, csrf string, want int) *httptest.ResponseRecorder {
+			t.Helper()
+			w := call(method, route, body, cookie, csrf, nil)
+			if w.Code != want {
+				t.Fatalf("%s %s: got %d, want %d", method, route, w.Code, want)
+			}
+			return w
+		}
+		list := request("GET", path+"/manifest-difficulties", nil, admin, "", 200)
+		if !strings.Contains(list.Body.String(), `"number":1`) {
+			t.Fatal("missing numeric difficulty options")
+		}
+		request("GET", path+"/manifest-difficulties", nil, player, "", 403)
+		request("POST", path+"/manifest-preview", []byte(file), admin, "", 403)
+		request("POST", path+"/manifest-preview", []byte(file), player, playerCSRF, 403)
+		request("POST", path+"/manifest-preview", []byte(strings.Replace(file, "schema_version: 1", "schema_version: 3", 1)), admin, adminCSRF, 400)
+		for _, invalid := range []string{
+			`{"title":"Demo","id":"not-editable"}`,
+			`{"title":"Demo","number":"Q-000001"}`,
+			`{"title":"Demo","knowledge_points":[]}`,
+			`{"title":"Demo","config":{"code":"not-editable"}}`,
+			`{"title":"Demo","config":{"problems":[{"id":"001","name":"One","score":10}]}}`,
+			`{"title":"Demo","config":{"problems":[{"id":"001","name":"One","evaluation":{"type":"manual"}}]}}`,
+		} {
+			request("POST", path, []byte(invalid), admin, adminCSRF, 400)
+		}
+		var before int
+		if err := db.QueryRow("SELECT count(*) FROM question_resources").Scan(&before); err != nil {
+			t.Fatal(err)
+		}
+		largeManifest := "#" + strings.Repeat("x", 1<<20) + "\n" + file
+		w := request("POST", path+"/manifest-preview", []byte(largeManifest), admin, adminCSRF, 200)
+		var preview struct {
+			Data competition.QuestionManifestPreview
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil {
+			t.Fatal(err)
+		}
+		t.Run("zip preview", func(t *testing.T) {
+			var body bytes.Buffer
+			z := zip.NewWriter(&body)
+			entries := map[string][]byte{
+				"bundle/info.yaml": []byte(largeManifest + "\nattachments: [guide.txt]\ncontainers: [missing.tar]"),
+				"bundle/guide.txt": make([]byte, (1<<20)+1), // Exercise uploads above the ordinary resource API limit.
+				"private-wp.docx":  []byte("outside manifest directory"),
+			}
+			for name, data := range entries {
+				w, err := z.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = w.Write(data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := z.Close(); err != nil {
+				t.Fatal(err)
+			}
+			url := path + "/manifest-preview"
+			headers := map[string]string{"Content-Type": "application/zip"}
+			w := call("POST", url, body.Bytes(), admin, adminCSRF, headers)
+			var result struct {
+				Data competition.QuestionManifestPreview
+			}
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Data.Archive == nil {
+				t.Fatal("ZIP preview failed", w.Code)
+			}
+			report := result.Data.Archive
+			if report.Manifest != "bundle/info.yaml" || len(report.Files) != 3 || !report.Files[0].Exists ||
+				report.Files[1].Exists || report.Files[2].Exists || result.Data.Content.Title != "Demo" {
+				t.Fatalf("unexpected ZIP report: %+v", report)
+			}
+			if w := call("POST", url, []byte("invalid zip"), admin, adminCSRF, headers); w.Code != 400 {
+				t.Fatal("invalid ZIP accepted", w.Code)
+			}
+			if matches, err := filepath.Glob(filepath.Join(root.Path, "temp", "question-preview-*")); err != nil || len(matches) != 0 {
+				t.Fatal("ZIP preview files left behind", err)
+			}
+		})
+
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM question_resources").Scan(&count); err != nil || count != before {
+			t.Fatal("preview wrote a resource", err)
+		}
+		input, err := json.Marshal(preview.Data.Content)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w = request("POST", path, input, admin, adminCSRF, 201)
+		var saved struct{ Data competition.QuestionResource }
+		if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil || saved.Data.ID == "" {
+			t.Fatal("create response missing resource", err)
+		}
+		resourcePath := path + "/" + saved.Data.ID
+		exportPath := resourcePath + "/manifest"
+		request("GET", exportPath+"?private=true", nil, player, playerCSRF, 403)
+		request("GET", resourcePath, nil, player, playerCSRF, 403)
+		for _, route := range []string{path, exportPath} {
+			w = request("GET", route, nil, admin, "", 200)
+			if strings.Contains(w.Body.String(), "PRIVATE-ANSWER") || strings.Contains(w.Body.String(), "private-wp.docx") {
+				t.Fatal("ordinary response exposed protected fields")
+			}
+		}
+		w = request("GET", exportPath+"?private=true", nil, admin, "", 200)
+		if !strings.Contains(w.Body.String(), "PRIVATE-ANSWER") || !strings.Contains(w.Body.String(), "private-wp.docx") ||
+			w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("internal export missing protected fields or cache control")
+		}
+
+		const update = "schema_version: 1\ngeneral: {name: Updated, version: 1.1.0}\nproblems: [{id: '001', description: Revised}]"
+		updatePath := resourcePath + "/manifest-preview"
+		request("POST", updatePath, []byte(update), player, playerCSRF, 403)
+		request("POST", updatePath, []byte(update), admin, "", 403)
+		request("POST", path+"/missing/manifest-preview", []byte(update), admin, adminCSRF, 404)
+		request("POST", updatePath, []byte("schema_version: 1\ngeneral: {id: forged}"), admin, adminCSRF, 400)
+		w = request("POST", updatePath, []byte(update), admin, adminCSRF, 200)
+		var updatedPreview struct {
+			Data competition.QuestionManifestPreview
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &updatedPreview); err != nil {
+			t.Fatal(err)
+		}
+		draft := updatedPreview.Data.Content
+		if updatedPreview.Data.Version != saved.Data.Version || draft.Title != "Updated" || draft.VersionLabel != "1.1.0" ||
+			draft.Difficulty != "EASY" || draft.Config.Writeup.File != "private-wp.docx" || len(draft.Config.Problems) != 1 {
+			t.Fatal("preview did not apply changes or retain omitted fields")
+		}
+		if problem := draft.Config.Problems[0]; problem.Name != "One" || problem.Answer != "PRIVATE-ANSWER" || problem.Description != "Revised" {
+			t.Fatal("preview did not merge matching subtask")
+		}
+		w = request("GET", resourcePath, nil, admin, "", 200)
+		if !strings.Contains(w.Body.String(), `"title":"Demo"`) || strings.Contains(w.Body.String(), `"title":"Updated"`) {
+			t.Fatal("preview altered the saved record")
+		}
+		input, err = json.Marshal(competition.QuestionResourceInput{
+			QuestionResourceContent: draft, Version: updatedPreview.Data.Version,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w = request("PUT", resourcePath, input, admin, adminCSRF, 200)
+		var updated struct{ Data competition.QuestionResource }
+		if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil || updated.Data.ID != saved.Data.ID ||
+			updated.Data.Number != saved.Data.Number || updated.Data.Version != saved.Data.Version+1 || updated.Data.Title != "Updated" ||
+			updated.Data.VersionLabel != saved.Data.VersionLabel {
+			t.Fatal("confirmed YAML update did not save to the original resource", err)
+		}
+		request("PUT", resourcePath, input, admin, adminCSRF, 409)
+		w = request("GET", resourcePath, nil, admin, "", 200)
+		if strings.Contains(w.Body.String(), `"action":"UPDATE"`) {
+			t.Fatal("ordinary YAML save created a visible revision")
+		}
+		input, err = json.Marshal(competition.QuestionResourceInput{
+			QuestionResourceContent: draft, Version: updated.Data.Version, UpdateVersion: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w = request("PUT", resourcePath, input, admin, adminCSRF, 200)
+		if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil || updated.Data.VersionLabel != "1.1.0" {
+			t.Fatal("explicit update did not save the version in the YAML draft", err)
+		}
+		w = request("GET", resourcePath, nil, admin, "", 200)
+		if strings.Count(w.Body.String(), `"action":"UPDATE"`) != 1 {
+			t.Fatal("explicit update did not record exactly one revision")
+		}
+		deleteBody, err := json.Marshal(map[string]int{"version": updated.Data.Version})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request("DELETE", resourcePath, deleteBody, admin, adminCSRF, 200)
+		request("POST", updatePath, []byte(update), admin, adminCSRF, 409)
+	})
 
 	x := competition.Set{Title: "API 训练", StartsAt: time.Now().Add(-time.Hour).UnixMilli(), EndsAt: time.Now().Add(time.Hour).UnixMilli(), Questions: []competition.Question{{Title: "Web", Category: "WEB", Tags: []string{"JWT"}, Difficulty: "EASY", Subtasks: []competition.Subtask{{Title: "第一步", Points: 100, Flag: "flag{http}"}}}}}
 	body, _ := json.Marshal(x)
@@ -187,11 +393,15 @@ func TestCompetitionHTTPWorkflow(t *testing.T) {
 		}
 	})
 
-	t.Run("player legacy attachments become durable binary downloads", func(t *testing.T) {
+	t.Run("referenced legacy attachments become durable binary downloads", func(t *testing.T) {
 		content := bytes.Repeat([]byte{0, 1, 127, 255}, 100000)
 		legacy := competition.Attachment{Name: "旧附件 测试.zip", Data: base64.StdEncoding.EncodeToString(content)}
-		draft := competition.Set{Title: "旧附件", StartsAt: x.StartsAt, EndsAt: x.EndsAt, Questions: []competition.Question{{Title: "题目", Difficulty: "EASY", Attachments: []competition.Attachment{legacy}, Subtasks: []competition.Subtask{{Title: "小题", Points: 10, Flag: "flag{legacy}", Attachments: []competition.Attachment{legacy}}}}}}
+		draft := competition.Set{Library: true, Title: "旧附件", StartsAt: x.StartsAt, EndsAt: x.EndsAt, Questions: []competition.Question{{Title: "题目", Difficulty: "EASY", Attachments: []competition.Attachment{legacy}, Subtasks: []competition.Subtask{{Title: "小题", Points: 10, Flag: "flag{legacy}", Attachments: []competition.Attachment{legacy}}}}}}
 		b, _ := json.Marshal(draft)
+		library := decode(call("POST", "/admin/sets", b, admin, adminCSRF, nil))
+		draft.Library = false
+		draft.Questions = []competition.Question{{SourceID: library.Questions[0].ID}}
+		b, _ = json.Marshal(draft)
 		saved := decode(call("POST", "/admin/sets", b, admin, adminCSRF, nil))
 		if reply := call("GET", "/sets/"+saved.ID, nil, player, "", nil); reply.Code != 404 {
 			t.Fatal("draft exposed")
@@ -200,10 +410,10 @@ func TestCompetitionHTTPWorkflow(t *testing.T) {
 		saved = decode(call("POST", "/admin/sets/"+saved.ID+"/status", status, admin, adminCSRF, nil))
 		// Simulate existing data created before file-backed attachments.
 		inline, _ := json.Marshal([]competition.Attachment{legacy})
-		if _, err := db.Exec("UPDATE challenges SET attachments_json=? WHERE id=?", string(inline), saved.Questions[0].ID); err != nil {
+		if _, err := db.Exec("UPDATE challenges SET attachments_json=? WHERE id=?", string(inline), library.Questions[0].ID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec("UPDATE subtask_resources SET attachments_json=? WHERE subtask_id=?", string(inline), saved.Questions[0].Subtasks[0].ID); err != nil {
+		if _, err := db.Exec("UPDATE subtask_resources SET attachments_json=? WHERE subtask_id=?", string(inline), library.Questions[0].Subtasks[0].ID); err != nil {
 			t.Fatal(err)
 		}
 		read := call("GET", "/sets/"+saved.ID, nil, player, "", nil)
@@ -583,6 +793,21 @@ func TestCompetitionHTTPWorkflow(t *testing.T) {
 	if w = call("POST", submitURL, []byte(`{"flag":"flag{http}"}`), player, playerCSRF, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"awarded_points":0`) {
 		t.Fatal("repeat score", w.Code, w.Body.String())
 	}
+	statsURL := "/admin/sets/" + x.ID + "/solve-statistics"
+	if w = call("GET", statsURL, nil, player, "", nil); w.Code != 403 {
+		t.Fatal("statistics accessible to player", w.Code)
+	}
+	w = call("GET", statsURL, nil, admin, "", nil)
+	var stats struct {
+		Data struct{ Items []competition.PlayerScores }
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &stats) != nil || len(stats.Data.Items) == 0 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	first := stats.Data.Items[0]
+	if first.Points != 100 || first.ByQuestion[x.Questions[0].ID] != 100 || first.BySubtask[x.Questions[0].Subtasks[0].ID] != 100 {
+		t.Fatal("incorrect competition or question score", first)
+	}
 	if w = call("GET", "/sets/"+x.ID+"/leaderboard", nil, player, "", nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"points":100`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -592,6 +817,113 @@ func TestCompetitionHTTPWorkflow(t *testing.T) {
 	if w = call("PUT", "/admin/sets/"+x.ID, body, admin, adminCSRF, nil); w.Code != 409 {
 		t.Fatal("published edit", w.Code)
 	}
+	t.Run("instantiate catalog resource", func(t *testing.T) {
+		resource := []byte(`{"title":"Catalog title","category":"WEB","difficulty":"EASY","config":{"background_description":"Background"}}`)
+		w := call("POST", resources, resource, admin, adminCSRF, nil)
+		var saved struct{ Data competition.QuestionResource }
+		if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &saved) != nil {
+			t.Fatal(w.Body.String())
+		}
+		url := resources + "/" + saved.Data.ID + "/instances?version=1"
+		headers := map[string]string{"Content-Type": "application/zip", "Idempotency-Key": strings.Repeat("a", 32)}
+		bundle := func(manifest string, files map[string][]byte) []byte {
+			t.Helper()
+			var body bytes.Buffer
+			z := zip.NewWriter(&body)
+			files["info.yaml"] = []byte(manifest)
+			for name, data := range files {
+				entry, err := z.Create("nested/" + name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = entry.Write(data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := z.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return body.Bytes()
+		}
+		const config = `schema_version: 2
+general: {scenario_description: Scenario}
+attachments: [guide.txt]
+problems: [{id: one, name: One, attachments: [part.txt], answer: secret-answer}]
+writeup: {file: answer.pdf, test_files: [test.txt]}
+`
+		files := map[string][]byte{"guide.txt": []byte("guide"), "part.txt": []byte("part"), "answer.pdf": []byte("%PDF-fixture"), "test.txt": []byte("private")}
+		post := func(body []byte, want int) string {
+			t.Helper()
+			w := call("POST", url, body, admin, adminCSRF, headers)
+			if w.Code != want {
+				t.Fatalf("instance returned %d: %s", w.Code, w.Body.String())
+			}
+			var res struct{ Data struct{ ID string } }
+			if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+				t.Fatal(err)
+			}
+			return res.Data.ID
+		}
+		body := bundle(config, files)
+		if w := call("POST", url, body, player, playerCSRF, headers); w.Code != 403 {
+			t.Fatal("player instantiated resource", w.Code)
+		}
+		if w := call("POST", url, body, admin, "", headers); w.Code != 403 {
+			t.Fatal("missing CSRF", w.Code)
+		}
+		if w := call("POST", strings.Replace(url, "version=1", "version=2", 1), body, admin, adminCSRF, headers); w.Code != 409 {
+			t.Fatal("stale revision", w.Code)
+		}
+		before, _ := os.ReadDir(filepath.Join(root.Path, "uploads/attachments"))
+		post(bundle(config, map[string][]byte{}), 400)
+		post(bundle(strings.Replace(config, "[guide.txt]", "[info.yaml]", 1), files), 400)
+		post(bundle(config+"containers: [part.txt]", files), 400)
+		post(bundle(config+"containers: [invalid.tar]", map[string][]byte{"guide.txt": {}, "part.txt": {}, "answer.pdf": []byte("%PDF-"), "test.txt": {}, "invalid.tar": []byte("invalid")}), 400)
+		after, _ := os.ReadDir(filepath.Join(root.Path, "uploads/attachments"))
+		if len(after) != len(before) {
+			t.Fatal("failed import leaked files")
+		}
+		id := post(body, 201)
+		if id == "" || post(body, 200) != id {
+			t.Fatal("retry created a different instance")
+		}
+		instance := decode(call("GET", "/sets/"+id, nil, admin, "", nil))
+		q := instance.Questions[0]
+		if !instance.Library || q.Title != "Catalog title" || q.Description != "Background\n\nScenario" || q.Subtasks[0].Flag != "secret-answer" || q.Subtasks[0].Points != 100 || q.SolutionDocument == nil {
+			t.Fatal("incomplete instantiated question", instance)
+		}
+		var original string
+		if err := db.QueryRow("SELECT archive_file FROM question_instance_origins WHERE set_id=?", id).Scan(&original); err != nil {
+			t.Fatal(err)
+		}
+		if w := call("GET", "/attachments/"+original, nil, admin, "", nil); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), body) {
+			t.Fatal("original ZIP unavailable")
+		}
+		contest := competition.Set{Title: "Instance contest", EndsAt: time.Now().Add(time.Hour).UnixMilli(), Questions: []competition.Question{{SourceID: q.ID}}}
+		selection, _ := json.Marshal(contest)
+		contest = decode(call("POST", "/admin/sets", selection, admin, adminCSRF, nil))
+		decode(call("POST", "/admin/sets/"+contest.ID+"/status", []byte(`{"status":"PUBLISHED","version":1}`), admin, adminCSRF, nil))
+		public := decode(call("GET", "/sets/"+contest.ID, nil, player, "", nil)).Questions[0]
+		if public.SolutionDocument != nil || public.Subtasks[0].Flag != "" || len(public.Attachments) != 1 || len(public.Subtasks[0].Attachments) != 1 {
+			t.Fatal("wrong player projection")
+		}
+		for fileID, want := range map[string]string{public.Attachments[0].FileID: "guide", public.Subtasks[0].Attachments[0].FileID: "part"} {
+			if w := call("GET", "/attachments/"+fileID, nil, player, "", nil); w.Code != 200 || w.Body.String() != want {
+				t.Fatal("failed public download")
+			}
+		}
+		if w := call("GET", "/attachments/"+original, nil, player, "", nil); w.Code != 404 {
+			t.Fatal("private archive accessible to player")
+		}
+		files["env.tar"] = archive.Bytes()
+		files["extra.tar"] = archive.Bytes()
+		withEnv := strings.Replace(config, "id: one,", "id: one, containers: [extra.tar],", 1) + "containers: [env.tar]"
+		id = post(bundle(withEnv, files), 201)
+		q = decode(call("GET", "/sets/"+id, nil, admin, "", nil)).Questions[0]
+		if !q.PackageValidated || q.Environment == nil || len(q.Environment.Services) != 4 || len(q.Subtasks[0].ServiceKeys) != 4 {
+			t.Fatal("merged service bindings missing", q.Environment, q.Subtasks)
+		}
+	})
 }
 
 // Kept as a small JSON map to exercise the public wire format.

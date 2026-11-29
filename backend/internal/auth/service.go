@@ -26,11 +26,13 @@ type Service struct {
 	dummy string
 }
 
-func New(db *sql.DB) *Service { h, _ := HashPassword(RandomToken()); return &Service{DB: db, dummy: h} }
+func New(db *sql.DB) *Service    { h, _ := HashPassword(RandomToken()); return &Service{DB: db, dummy: h} }
+func validRole(role string) bool { return role == "ADMIN" || role == "TESTER" || role == "PLAYER" }
+
 func (s *Service) CreateUser(ctx context.Context, actor, username, display, password, role string, bootstrap bool) (User, error) {
 	username = strings.ToLower(strings.TrimSpace(username))
 	display = strings.TrimSpace(display)
-	if !usernamePattern.MatchString(username) || len(display) == 0 || len(display) > 128 || (role != "ADMIN" && role != "PLAYER") {
+	if !usernamePattern.MatchString(username) || len(display) == 0 || len(display) > 128 || !validRole(role) {
 		return User{}, ErrValidation
 	}
 	hash, err := HashPassword(password)
@@ -165,6 +167,43 @@ func (s *Service) SetStatus(ctx context.Context, actor, id, status string) error
 		}
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO audit_logs(id,actor_id,action,target_id,created_at) VALUES(?,?,?,?,?)", RandomToken(), actor, "user.status."+status, id, time.Now().UnixMilli()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Service) SetRole(ctx context.Context, actor, id, role string) error {
+	if !validRole(role) {
+		return ErrValidation
+	}
+	if actor == id && role != "ADMIN" {
+		return ErrConflict
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Recheck the actor in the write transaction in case another admin changed their role.
+	var authorized bool
+	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND role='ADMIN' AND status='ACTIVE')", actor).Scan(&authorized); err != nil {
+		return err
+	}
+	if !authorized {
+		return ErrConflict
+	}
+	result, err := tx.ExecContext(ctx, "UPDATE users SET role=? WHERE id=?", role, id)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO audit_logs(id,actor_id,action,target_id,created_at) VALUES(?,?,?,?,?)", RandomToken(), actor, "user.role."+role, id, time.Now().UnixMilli()); err != nil {
 		return err
 	}
 	return tx.Commit()

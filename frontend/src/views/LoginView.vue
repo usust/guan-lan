@@ -6,6 +6,8 @@ import { api, errorMessage } from '../api'
 import { useAuthStore } from '../stores/auth'
 import { homeFor } from '../router/access'
 
+import GlassLandscape from '../components/GlassLandscape.vue'
+import PlatformMark from '../components/PlatformMark.vue'
 import { platform } from '../stores/platform'
 
 const auth = useAuthStore()
@@ -59,7 +61,7 @@ async function submit(): Promise<void> {
       form.password = ''
       form.confirmPassword = ''
       registering.value = false
-      success.value = '注册成功，账号已保存到本地。请使用新账号登录。'
+      success.value = '注册成功，请登录。'
       await nextTick()
       formRef.value?.clearValidate()
     } else {
@@ -82,42 +84,47 @@ async function retrySession(): Promise<void> {
 
 <template>
   <section class="login-layout">
-    <div class="login-intro">
-      <p class="eyebrow"><img v-if="platform.icon" :src="platform.icon" alt="" class="platform-brand-icon" />{{ platform.name }}</p>
-      <h1>从这里开始。</h1>
-      <p>统一的账号入口，清晰的管理空间。</p>
-      <p class="muted">账号与平台数据保存在运行后端的本机，不依赖云端存储。注册账号后即可参与竞赛与训练。</p>
-    </div>
-    <el-card class="login-card" shadow="never">
-      <h2>{{ registering ? '注册账号' : '登录账号' }}</h2>
-      <p class="muted">{{ registering ? '创建选手账号，开始竞赛与训练。' : '使用已有账号登录，或注册一个新账号。' }}</p>
+    <GlassLandscape />
+    <section class="login-card" :aria-label="registering ? '注册账号' : '登录账号'">
+      <div class="login-brand"><PlatformMark /><span>{{ platform.name }}</span></div>
+      <div class="auth-mode" role="group" aria-label="账号操作" :class="{ registering }">
+        <button type="button" :aria-pressed="!registering" :disabled="submitting" @click="registering && switchMode()">登录</button>
+        <button type="button" :aria-pressed="registering" :disabled="submitting" @click="!registering && switchMode()">注册</button>
+      </div>
       <el-alert v-if="auth.initializationError" :title="auth.initializationError" type="warning" :closable="false" show-icon>
         <el-button link type="primary" :loading="auth.initializing" @click="retrySession">重新验证登录状态</el-button>
       </el-alert>
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon class="form-alert" />
       <el-alert v-if="success" :title="success" type="success" :closable="false" show-icon class="form-alert" />
-      <el-form ref="formRef" :model="form" :rules="rules" :validate-on-rule-change="false" label-position="top" @submit.prevent="submit">
-        <el-form-item label="用户名" prop="username">
-          <el-input v-model="form.username" name="username" autocomplete="username" placeholder="请输入用户名" :disabled="submitting" />
+      <el-form ref="formRef" :model="form" :rules="rules" :validate-on-rule-change="false" label-position="top" hide-required-asterisk @submit.prevent="submit">
+        <el-form-item label="用户名" for="auth-username" prop="username">
+          <el-input v-model="form.username" id="auth-username" name="username" autocomplete="username" :placeholder="registering ? '3–64 位字母、数字或 _ . -' : undefined" :disabled="submitting" />
         </el-form-item>
-        <el-form-item label="密码" prop="password">
-          <el-input v-model="form.password" name="password" type="password" :autocomplete="registering ? 'new-password' : 'current-password'" :placeholder="registering ? '12–128字节，建议使用长密码' : '请输入密码'" show-password :disabled="submitting" />
+        <el-form-item label="密码" for="auth-password" prop="password">
+          <el-input v-model="form.password" id="auth-password" name="password" type="password" :autocomplete="registering ? 'new-password' : 'current-password'" :placeholder="registering ? '12–128 字节' : undefined" show-password :disabled="submitting" />
         </el-form-item>
-        <el-form-item v-if="registering" label="确认密码" prop="confirmPassword" required>
-          <el-input v-model="form.confirmPassword" name="confirm-password" type="password" autocomplete="new-password" placeholder="请再次输入密码" show-password :disabled="submitting" />
-        </el-form-item>
+        <el-collapse-transition>
+          <el-form-item v-if="registering" label="确认密码" for="auth-confirm-password" prop="confirmPassword" required>
+            <el-input v-model="form.confirmPassword" id="auth-confirm-password" name="confirm-password" type="password" autocomplete="new-password" show-password :disabled="submitting" />
+          </el-form-item>
+        </el-collapse-transition>
         <el-button class="full-width" type="primary" native-type="submit" :loading="submitting">{{ registering ? '注册账号' : '登录' }}</el-button>
       </el-form>
-      <p class="auth-switch muted">
-        {{ registering ? '已有账号？' : '还没有账号？' }}
-        <el-button link type="primary" :disabled="submitting" @click="switchMode">{{ registering ? '返回登录' : '注册账号' }}</el-button>
-      </p>
-      <p v-if="registering" class="storage-note muted">账号存入本地数据库，密码以加盐哈希保存。</p>
-    </el-card>
+    </section>
   </section>
 </template>
 
 <style scoped>
-.auth-switch { margin: 20px 0 0; text-align: center; font-size: 14px; }
-.storage-note { margin: 12px 0 0; text-align: center; font-size: 12px; }
+.login-layout { position: relative; isolation: isolate; display: grid; place-items: center; min-height: 100dvh; padding: 32px 18px; }
+.login-card { position: relative; width: min(100%, 384px); padding: 34px clamp(22px, 4vw, 36px) 36px; text-align: center; border: 1px solid var(--glass-edge); border-radius: 28px; background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: inset 0 1px 0 #fff, 0 16px 60px -18px #35436a47; }
+.login-brand { --mark-size: 32px; display: flex; justify-content: center; align-items: center; gap: 9px; margin-bottom: 18px; font-weight: 600; overflow-wrap: anywhere; }
+.auth-mode { position: relative; display: grid; grid-template-columns: 1fr 1fr; padding: 3px; margin-bottom: 23px; border-radius: 12px; background: #2b3d7110; box-shadow: inset 0 1px 2px #303d5e0c; }
+.auth-mode::before { content: ''; position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc(50% - 3px); z-index: 0; border-radius: 9px; background: #fff; box-shadow: 0 1px 4px #3d4c6f26; transition: transform var(--motion-panel); }
+.auth-mode.registering::before { transform: translateX(100%); }
+.auth-mode button { z-index: 1; padding: 7px; border: 0; border-radius: 9px; background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 14px; }
+.auth-mode button[aria-pressed="true"] { color: var(--accent); font-weight: 600; }
+.login-card .el-form { text-align: left; }
+.login-card .el-alert { margin-bottom: 16px; text-align: left; }
+.login-card :deep(.el-input__wrapper) { min-height: 42px; background: #ffffffd9; }
+.login-card .full-width { height: 43px; margin-top: 4px; }
 </style>

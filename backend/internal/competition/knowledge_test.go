@@ -6,23 +6,15 @@ import (
 	"testing"
 )
 
-func TestKnowledgeHierarchyLinksAndMerge(t *testing.T) {
+func TestIndependentKnowledgeHierarchyAndMerge(t *testing.T) {
 	s, ctx := setup(t)
-	for _, p := range [][3]string{{"身份认证", "", "WEB"}, {"JWT", "身份认证", "WEB"}, {"令牌伪造", "", "PWN"}, {"签名校验", "JWT", "WEB"}} {
-		if err := s.SetKnowledge(ctx, "admin", p[0], p[1], true, p[2]); err != nil {
+	for _, p := range [][2]string{{"身份认证", ""}, {"JWT", "身份认证"}, {"令牌伪造", ""}, {"签名校验", "JWT"}} {
+		if err := s.SetKnowledge(ctx, "admin", p[0], p[1], true); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := s.SetKnowledge(ctx, "admin", "无归属", "", true); err == nil {
-		t.Fatal("accepted unowned creation")
-	}
 	if err := s.SetKnowledge(ctx, "admin", "身份认证", "签名校验", false); err == nil {
 		t.Fatal("cycle accepted")
-	}
-	for _, owners := range [][]string{{"WEB", "PWN"}, {}, {"不存在"}} {
-		if err := s.LinkKnowledgeTypes(ctx, "admin", "JWT", owners); err == nil {
-			t.Fatal("invalid ownership accepted", owners)
-		}
 	}
 	points, err := s.KnowledgePoints(ctx)
 	if err != nil {
@@ -37,9 +29,6 @@ func TestKnowledgeHierarchyLinksAndMerge(t *testing.T) {
 		}
 		t.Fatal("missing point", name)
 		return KnowledgePoint{}
-	}
-	if find("JWT").Owner != "WEB" || !reflect.DeepEqual(find("JWT").Types, []string{"WEB"}) {
-		t.Fatal("ownership changed after invalid request", points)
 	}
 	x := draft()
 	x.Library = true
@@ -61,8 +50,8 @@ func TestKnowledgeHierarchyLinksAndMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if find("签名校验").Parent != "令牌伪造" || find("签名校验").Owner != "PWN" {
-		t.Fatal("merge lost subtree ownership", points)
+	if find("签名校验").Parent != "令牌伪造" {
+		t.Fatal("merge lost subtree", points)
 	}
 	got, _ := s.Get(ctx, x.ID, "admin", true)
 	if !reflect.DeepEqual(got.Questions[0].Tags, []string{"令牌伪造"}) || got.Version != x.Version+2 {
@@ -75,15 +64,11 @@ func TestKnowledgeHierarchyLinksAndMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if find("签名校验").Owner != "逆向" || find("令牌伪造").Owner != "逆向" {
-		t.Fatal("type merge lost ownership", points)
+	if find("签名校验").Parent != "令牌伪造" || find("令牌伪造").Parent != "" {
+		t.Fatal("type merge changed knowledge hierarchy", points)
 	}
-	if err = s.LinkKnowledgeTypes(ctx, "admin", "签名校验", []string{"WEB"}); err != nil {
+	if err = s.SetKnowledge(ctx, "admin", "签名校验", "", false); err != nil {
 		t.Fatal(err)
-	}
-	points, _ = s.KnowledgePoints(ctx)
-	if find("签名校验").Parent != "" || find("签名校验").Owner != "WEB" {
-		t.Fatal("cross-type move did not detach", points)
 	}
 	if _, err = s.ChangeTaxonomy(ctx, "admin", "tag", TaxonomyChange{Source: "令牌伪造", Mode: "delete"}); err != nil {
 		t.Fatal(err)
@@ -96,7 +81,7 @@ func TestKnowledgeHierarchyLinksAndMerge(t *testing.T) {
 
 func TestLibraryKnowledgeOnlyUpdatePreservesContentAndRejectsStale(t *testing.T) {
 	s, ctx := setup(t)
-	if err := s.SetKnowledge(ctx, "admin", "SQL 注入", "", true, "WEB"); err != nil {
+	if err := s.SetKnowledge(ctx, "admin", "SQL 注入", "", true); err != nil {
 		t.Fatal(err)
 	}
 	x := draft()

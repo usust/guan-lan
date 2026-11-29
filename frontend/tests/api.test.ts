@@ -40,6 +40,19 @@ describe('API transport', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
+  it('saves selected library questions as references', async () => {
+    fetchMock.mockResolvedValue(reply({ data: {} }))
+    await api.saveSet({
+      id: 'competition', title: 'Competition', description: '', status: 'DRAFT', starts_at: 0, ends_at: 100, version: 1,
+      questions: [{
+        id: 'selection', source_id: 'library-question', title: 'Library question', description: 'Current content',
+        category: 'WEB', difficulty: 'EASY', environment: null, package_validated: false, subtasks: [],
+      }],
+    })
+    expect(JSON.parse(fetchMock.mock.calls[0]![1]!.body as string).questions)
+      .toEqual([{ id: 'selection', source_id: 'library-question' }])
+  })
+
   it('registers through the public endpoint without requesting a role', async () => {
     const user = { id: 'new-user', username: 'player', display_name: 'player', role: 'PLAYER', status: 'ACTIVE' }
     fetchMock.mockResolvedValue(reply({ data: { user } }, 201))
@@ -216,14 +229,14 @@ describe('taxonomy management', () => {
 })
 
 
-it('sends a single knowledge owner without changing question selections', async () => {
+it('creates a knowledge point without a question type', async () => {
  setCsrfToken('knowledge-token')
- fetchMock.mockResolvedValue(reply({ data: { updated: true } }))
- await api.linkKnowledgeTypes('JWT', ['WEB'])
+ fetchMock.mockResolvedValue(reply({ data: { created: true } }))
+ await api.createKnowledgePoint('JWT', '身份认证')
  const [path, options] = fetchMock.mock.calls[0]!
- expect(path).toBe('/api/v1/admin/knowledge-points/JWT/types')
- expect(options?.method).toBe('PUT')
- expect(JSON.parse(options?.body as string)).toEqual({ types: ['WEB'] })
+ expect(path).toBe('/api/v1/admin/knowledge-points')
+ expect(options?.method).toBe('POST')
+ expect(JSON.parse(options?.body as string)).toEqual({ name: 'JWT', parent_name: '身份认证' })
  expect(new Headers(options?.headers).get('X-CSRF-Token')).toBe('knowledge-token')
 })
 

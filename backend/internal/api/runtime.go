@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	runtimepkg "huashan/internal/runtime"
+	runtimepkg "guanlan/internal/runtime"
 	"net/http"
 	"strings"
 	"time"
@@ -26,7 +26,7 @@ func (s *Server) registerRuntime(secured, admin *gin.RouterGroup) {
 		}
 		// Scope the question to the requested set before any Engine operation.
 		var n int
-		if err := s.auth.DB.QueryRowContext(c.Request.Context(), "SELECT count(*) FROM challenges WHERE id=? AND set_id=?", c.Param("question"), c.Param("id")).Scan(&n); err != nil {
+		if err := s.auth.DB.QueryRowContext(c.Request.Context(), "SELECT count(*) FROM resolved_questions WHERE id=? AND set_id=?", c.Param("question"), c.Param("id")).Scan(&n); err != nil {
 			handleError(c, err)
 			return
 		}
@@ -122,7 +122,7 @@ func (s *Server) runtimeAccess(c *gin.Context) bool {
 		return false
 	}
 	var n int
-	err := s.auth.DB.QueryRowContext(c.Request.Context(), `SELECT count(*) FROM subtasks t JOIN subtask_resources r ON r.subtask_id=t.id JOIN challenges q ON q.id=t.challenge_id JOIN challenge_sets s ON q.set_id=s.id WHERE t.id=? AND r.service_keys_json NOT IN ('null','[]') AND s.status='PUBLISHED' AND q.environment_json!='null'`, c.Param("id")).Scan(&n)
+	err := s.auth.DB.QueryRowContext(c.Request.Context(), `SELECT count(*) FROM resolved_subtasks t JOIN resolved_questions q ON q.id=t.challenge_id JOIN challenge_sets s ON q.set_id=s.id WHERE t.id=? AND t.service_keys_json NOT IN ('null','[]') AND s.status='PUBLISHED' AND q.environment_json!='null'`, c.Param("id")).Scan(&n)
 	if err != nil {
 		handleError(c, err)
 		return false

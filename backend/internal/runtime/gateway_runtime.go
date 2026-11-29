@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"time"
 
-	"huashan/internal/environment"
+	"guanlan/internal/environment"
 )
 
 func (m *Manager) createGateway(ctx context.Context, id, internal string, manifest environment.Manifest) ([]Endpoint, error) {

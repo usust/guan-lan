@@ -92,33 +92,33 @@ const totalSize = computed(() => formatSize(files.value.reduce((total, file) => 
 
 <style scoped>
 .attachment-list { width: 100%; min-width: 0; overflow: hidden; background: transparent; font-size: 14px; line-height: 1.5; }
-.attachment-list-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; min-height: 46px; padding: 10px 14px; background: #f3f7f5; }
+.attachment-list-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; min-height: 46px; padding: 10px 14px; background: var(--wash); }
 .attachment-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
-.attachment-count { color: #20322d; font-weight: 600; }
-.attachment-total { color: #65766e; font-size: 12px; font-variant-numeric: tabular-nums; }
+.attachment-count { color: var(--ink); font-weight: 600; }
+.attachment-total { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .attachment-items { list-style: none; margin: 0; padding: 0; }
-.attachment-item { display: flex; align-items: center; gap: 12px; padding: 14px; border-top: 1px solid #e5ebe8; }
-.attachment-item:hover, .attachment-item:focus-within { background: #f8faf9; }
-.attachment-file-icon { position: relative; flex: 0 0 34px; width: 34px; height: 40px; color: #65766e; }
+.attachment-item { display: flex; align-items: center; gap: 12px; padding: 14px; border-top: 1px solid var(--line); }
+.attachment-item:hover, .attachment-item:focus-within { background: var(--el-fill-color-lighter); }
+.attachment-file-icon { position: relative; flex: 0 0 34px; width: 34px; height: 40px; color: var(--muted); }
 .attachment-file-icon > svg { width: 100%; height: 100%; }
 .attachment-file-icon > span { position: absolute; left: 0; right: 0; top: 19px; text-align: center; font-size: 9px; font-weight: 700; line-height: 14px; }
-.file-tone-document { color: #226953; }
+.file-tone-document { color: var(--accent); }
 .file-tone-archive { color: #94651c; }
 .file-tone-image, .file-tone-code { color: #386b94; }
 .attachment-file-info { flex: 1; min-width: 0; }
-.attachment-name { display: block; width: 100%; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 0; background: transparent; color: #20322d; font: inherit; font-weight: 500; text-align: left; cursor: pointer; }
-.attachment-name:hover { color: #226953; text-decoration: underline; text-underline-offset: 3px; }
-.attachment-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; color: #65766e; font-size: 12px; line-height: 1.5; }
+.attachment-name { display: block; width: 100%; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 0; background: transparent; color: var(--ink); font: inherit; font-weight: 500; text-align: left; cursor: pointer; }
+.attachment-name:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.attachment-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .attachment-type { min-width: 0; overflow-wrap: anywhere; }
 .attachment-size { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .attachment-actions { display: flex; flex-shrink: 0; align-items: center; gap: 4px; }
-.attachment-download, .attachment-remove { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 32px; min-height: 32px; padding: 6px 8px; border: 0; border-radius: 5px; background: transparent; color: #226953; font: inherit; font-size: 12px; line-height: 20px; cursor: pointer; }
+.attachment-download, .attachment-remove { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 32px; min-height: 32px; padding: 6px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--accent); font: inherit; font-size: 12px; line-height: 20px; cursor: pointer; }
 .attachment-download svg { width: 17px; height: 17px; }
-.attachment-download:hover { background: #edf4f0; }
+.attachment-download:hover { background: var(--el-color-primary-light-9); }
 .attachment-remove { color: #b0443d; }
 .attachment-remove:hover:not(:disabled) { background: #fdf0ef; }
 .attachment-remove:disabled { opacity: .5; cursor: not-allowed; }
-.attachment-list button:focus-visible { outline: 2px solid #226953; outline-offset: 2px; }
+.attachment-list button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .is-compact .attachment-item { gap: 8px; padding: 12px 10px; }
 .is-compact .attachment-list-header { padding: 10px; }
 .is-compact .attachment-actions { gap: 0; }

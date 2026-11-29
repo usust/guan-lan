@@ -3,7 +3,6 @@ export interface QuestionTypeEntry {
  parent_name?: string
  question_count: number
  usage_count: number
- knowledge_count?: number
 }
 export interface QuestionTypeNode extends QuestionTypeEntry {
  children: QuestionTypeNode[]

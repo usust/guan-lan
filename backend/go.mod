@@ -1,4 +1,4 @@
-module huashan
+module guanlan
 
 go 1.25
 
