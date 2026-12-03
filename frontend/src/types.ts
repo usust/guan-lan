@@ -43,8 +43,8 @@ export interface CreateUserInput {
 export interface EnvironmentManifest {
   format_version: number
   version: string
-  architecture: 'amd64' | 'arm64'
-  images: { source_file?: string; name?: string; key: string; file: string; sha256: string }[]
+  architecture: 'amd64' | 'arm64' | 'amd64+arm64'
+  images: { source_file?: string; name?: string; key: string; file: string; sha256: string; arm64?: { file: string; sha256: string } }[]
   services: {
     id?: string; name?: string; key: string; image: string; depends_on: string[] | null; memory_mb: number; cpu: number; resource_limits_enabled?: boolean; pids_limit?: number
     ports: { port: number; protocol: 'tcp' | 'udp'; public: boolean; label: string }[] | null

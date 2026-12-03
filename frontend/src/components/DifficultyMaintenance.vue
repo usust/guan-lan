@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import TaxonomyActionIcon from './TaxonomyActionIcon.vue'
 import { ApiError, errorMessage, request } from '../api'
-import { difficulties, difficultyBands, difficultyLevels, fixedScaleAvailable, loadDifficulties, setDifficulties, type DifficultyScale } from '../stores/difficulties'
+import { difficulties, difficultyLevels, loadDifficulties, setDifficulties, type DifficultyScale } from '../stores/difficulties'
 
-const offsets = [-1, 0, 1] as const
+const bands = computed(() => [0, 3, 6].map(start => ({
+ start, levels: difficultyLevels.value.slice(start, start + 3),
+})).filter(band => band.levels.length))
 const error = ref('')
 const loading = ref(true)
 const saving = ref(false)
@@ -16,14 +18,13 @@ async function load() {
  error.value = ''
  try {
   await loadDifficulties()
-  if (!fixedScaleAvailable.value) error.value = '请重启更新后的后端，以启用九级难度配置。'
  } catch (e) { error.value = errorMessage(e) }
  finally { loading.value = false }
 }
 
 function edit(rank: number) {
  const code = difficultyLevels.value[rank - 1]
- editor.value = { code, rank, name: difficulties[code], previous: { settings: { ...difficulties }, order: [...difficultyLevels.value] } }
+ editor.value = { code, rank, name: difficulties.value[code], previous: { settings: { ...difficulties.value }, order: [...difficultyLevels.value] } }
 }
 
 async function save() {
@@ -53,14 +54,15 @@ onMounted(load)
 <template>
  <section class="difficulty-scale" aria-label="难度等级" v-loading="loading">
   <el-alert v-if="error" :title="error" type="warning" :closable="false" />
-  <div class="bands">
-   <section v-for="band in difficultyBands" :key="band.code" class="band" :data-band="band.code" :aria-labelledby="`band-${band.code}`">
-    <h2 :id="`band-${band.code}`">{{ difficulties[band.code] }}</h2>
-    <ol :start="band.anchor - 1">
-     <li v-for="offset in offsets" :key="offset" :class="{ anchor: offset === 0 }">
-      <span class="level-number">{{ band.anchor + offset }} 级</span>
-      <div class="level-text"><strong>{{ difficulties[difficultyLevels[band.anchor + offset - 1]] }}</strong><small>{{ offset === 0 ? '基准' : offset < 0 ? '基准 −1' : '基准 +1' }}</small></div>
-      <button type="button" class="edit-action" title="编辑名称" :aria-label="`编辑第${band.anchor + offset}级名称`" :disabled="loading || saving || !!error" @click="edit(band.anchor + offset)"><TaxonomyActionIcon name="rename" /></button>
+  <el-empty v-else-if="!loading && !bands.length" description="暂无难度配置，可在平台数据管理中导入题目属性配置" />
+  <div v-else-if="!loading" class="bands">
+   <section v-for="band in bands" :key="band.start" class="band" :data-band="band.levels[1]" :aria-labelledby="`band-${band.start}`">
+    <h2 :id="`band-${band.start}`">{{ difficulties[band.levels[1]] }}</h2>
+    <ol :start="band.start + 1">
+     <li v-for="(code, i) in band.levels" :key="code" :class="{ anchor: i === 1 }">
+      <span class="level-number">{{ band.start + i + 1 }} 级</span>
+      <div class="level-text"><strong>{{ difficulties[code] }}</strong><small>{{ i === 1 ? '基准' : i === 0 ? '基准 −1' : '基准 +1' }}</small></div>
+      <button type="button" class="edit-action" title="编辑名称" :aria-label="`编辑第${band.start + i + 1}级名称`" :disabled="loading || saving || !!error" @click="edit(band.start + i + 1)"><TaxonomyActionIcon name="rename" /></button>
      </li>
     </ol>
    </section>

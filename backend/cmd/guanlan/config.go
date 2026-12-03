@@ -12,7 +12,9 @@ import (
 	"strings"
 )
 
+type dockerNode struct{ name, socket, host string }
 type config struct {
+	DockerNodes       []dockerNode
 	Root              string
 	Listen            string
 	Username          string
@@ -96,7 +98,16 @@ func readConfig(path string) (config, error) {
 		case "docker_endpoint":
 			cfg.DockerEndpoint = value
 		default:
-			return config{}, fmt.Errorf("INI line %d: unknown key %q", line, key)
+			if !strings.HasPrefix(key, "docker_node.") {
+				return config{}, fmt.Errorf("INI line %d: unknown key %q", line, key)
+			}
+			name := strings.TrimPrefix(key, "docker_node.")
+			socket, host, ok := strings.Cut(value, ",")
+			socket, host = strings.TrimSpace(socket), strings.TrimSpace(host)
+			if !ok || !strings.HasPrefix(socket, "unix:///") || !validRuntimePublicHost(host) {
+				return config{}, fmt.Errorf("INI line %d: docker_node requires unix socket, public host", line)
+			}
+			cfg.DockerNodes = append(cfg.DockerNodes, dockerNode{name, socket, host})
 		}
 	}
 	if err := scanner.Err(); err != nil {

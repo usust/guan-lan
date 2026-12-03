@@ -63,6 +63,45 @@ func TestPlatformSettings(t *testing.T) {
 		handler.ServeHTTP(w, req)
 		return w
 	}
+	t.Run("catalog pages read configuration changes", func(t *testing.T) {
+		for _, endpoint := range []string{"question-types", "knowledge-points", "question-resources", "activity-archives"} {
+			w := call("GET", "/admin/"+endpoint, "", token, "")
+			if w.Code != 200 || !strings.Contains(w.Body.String(), `"items":[]`) {
+				t.Fatal(endpoint, w.Body.String())
+			}
+		}
+		if w := call("GET", "/difficulties?ordered=1", "", "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"order":[]`) {
+			t.Fatal(w.Body.String())
+		}
+		file := filepath.Join(root.Path, "config", "question-attributes.yaml")
+		empty, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		configureQuestionAttributes(t, root)
+		if w := call("GET", "/admin/question-types", "", token, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"WEB"`) {
+			t.Fatal(w.Body.String())
+		}
+		if err = os.WriteFile(file, []byte("invalid"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if w := call("GET", "/admin/question-types", "", token, ""); w.Code != 503 {
+			t.Fatal(w.Body.String())
+		}
+		if data, err := os.ReadFile(file); err != nil || string(data) != "invalid" {
+			t.Fatal("invalid configuration was overwritten", err)
+		}
+		if err = os.WriteFile(file, empty, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if w := call("GET", "/admin/question-types", "", token, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"items":[]`) {
+			t.Fatal(w.Body.String())
+		}
+		if w := call("GET", "/difficulties?ordered=1", "", "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"order":[]`) {
+			t.Fatal(w.Body.String())
+		}
+	})
+	configureQuestionAttributes(t, root)
 	t.Run("catalog files", func(t *testing.T) {
 		const url = "/admin/platform-settings/catalogs/"
 		for _, kind := range []string{"question-attributes", "question-resources", "activity-archives"} {

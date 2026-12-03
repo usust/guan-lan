@@ -26,6 +26,17 @@ import (
 	"guanlan/internal/storage"
 )
 
+func configureQuestionAttributes(t *testing.T, root *storage.Root) {
+	t.Helper()
+	data, err := os.ReadFile("testdata/question-attributes.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root.Path, "config", "question-attributes.yaml"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCompetitionHTTPWorkflow(t *testing.T) {
 	p, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -36,6 +47,7 @@ func TestCompetitionHTTPWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
+	configureQuestionAttributes(t, root)
 	db, err := database.Open(root.DatabasePath(), root.PlatformID)
 	if err != nil {
 		t.Fatal(err)
@@ -818,7 +830,8 @@ func TestCompetitionHTTPWorkflow(t *testing.T) {
 		t.Fatal("published edit", w.Code)
 	}
 	t.Run("instantiate catalog resource", func(t *testing.T) {
-		resource := []byte(`{"title":"Catalog title","category":"WEB","difficulty":"EASY","config":{"background_description":"Background"}}`)
+		// Legacy entries without a saved configuration still obtain it from the ZIP.
+		resource := []byte(`{"title":"Catalog title","category":"WEB","difficulty":"EASY"}`)
 		w := call("POST", resources, resource, admin, adminCSRF, nil)
 		var saved struct{ Data competition.QuestionResource }
 		if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &saved) != nil {
@@ -846,7 +859,7 @@ func TestCompetitionHTTPWorkflow(t *testing.T) {
 			return body.Bytes()
 		}
 		const config = `schema_version: 2
-general: {scenario_description: Scenario}
+general: {background_description: Background, scenario_description: Scenario}
 attachments: [guide.txt]
 problems: [{id: one, name: One, attachments: [part.txt], answer: secret-answer}]
 writeup: {file: answer.pdf, test_files: [test.txt]}
@@ -922,6 +935,30 @@ writeup: {file: answer.pdf, test_files: [test.txt]}
 		q = decode(call("GET", "/sets/"+id, nil, admin, "", nil)).Questions[0]
 		if !q.PackageValidated || q.Environment == nil || len(q.Environment.Services) != 4 || len(q.Subtasks[0].ServiceKeys) != 4 {
 			t.Fatal("merged service bindings missing", q.Environment, q.Subtasks)
+		}
+
+		// A normal catalog save must take precedence over the original ZIP.
+		const originalManifest = `schema_version: 2
+general: {name: Original}
+attachments: [old.txt]
+problems: [{id: one, name: One, answer: ''}, {id: two, name: Two, answer: old}, {id: removed, name: Removed}]
+`
+		zipBody := bundle(originalManifest, map[string][]byte{"guide.txt": []byte("guide"), "old.txt": []byte("old")})
+		update := []byte(`{"version":1,"title":"Edited","category":"WEB","difficulty":"EASY","config":{"attachments":["guide.txt"],"problems":[{"id":"two","name":"Two","answer":"replacement"},{"id":"one","name":"One","answer":"filled"}]}}`)
+		resourcePath := resources + "/" + saved.Data.ID
+		if w := call("PUT", resourcePath, update, admin, adminCSRF, nil); w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		post(zipBody, 409)
+		url = resourcePath + "/instances?version=2"
+		post(bundle(originalManifest, map[string][]byte{"old.txt": []byte("old")}), 400)
+		id = post(zipBody, 201)
+		q = decode(call("GET", "/sets/"+id, nil, admin, "", nil)).Questions[0]
+		if q.Title != "Edited" || len(q.Subtasks) != 2 || q.Subtasks[0].Title != "Two" || q.Subtasks[0].Flag != "replacement" || q.Subtasks[1].Title != "One" || q.Subtasks[1].Flag != "filled" {
+			t.Fatal("instance did not retain the saved title, subtask order and answers")
+		}
+		if len(q.Attachments) != 1 || q.Attachments[0].Name != "guide.txt" {
+			t.Fatal("instance did not use the saved attachment selection")
 		}
 	})
 }

@@ -20,6 +20,7 @@ func TestSystemReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
+	configureQuestionAttributes(t, root)
 	db, err := database.Open(root.DatabasePath(), root.PlatformID)
 	if err != nil {
 		t.Fatal(err)

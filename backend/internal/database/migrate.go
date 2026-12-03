@@ -194,6 +194,14 @@ func migrate(db *sql.DB, platformID string, migrations []migration) error {
 			return err
 		}
 	}
+	// Historical migration checksums also apply to upgrades. On a new installation
+	// their seed rows have never been user data and must not enter the catalogs.
+	if version == 0 && len(migrations) == len(schemaMigrations) {
+		if _, err = tx.Exec(`DELETE FROM question_types; DELETE FROM difficulties; DELETE FROM manifest_difficulty_numbers;
+			DELETE FROM sqlite_sequence WHERE name='manifest_difficulty_numbers'`); err != nil {
+			return err
+		}
+	}
 	if version < len(migrations) {
 		var violations int
 		if err = tx.QueryRow("SELECT count(*) FROM pragma_foreign_key_check").Scan(&violations); err != nil {

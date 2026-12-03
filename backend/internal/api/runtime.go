@@ -17,7 +17,6 @@ func runtimeError(c *gin.Context, err error) {
 }
 func (s *Server) registerRuntime(secured, admin *gin.RouterGroup) {
 	admin.POST("/sets/:id/questions/:question/verify", func(c *gin.Context) {
-		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(82 * time.Minute))
 		var input struct {
 			Version int `json:"version"`
 		}
@@ -38,6 +37,7 @@ func (s *Server) registerRuntime(secured, admin *gin.RouterGroup) {
 			fail(c, 503, "RUNTIME_UNAVAILABLE", "Docker Socket 配置无效")
 			return
 		}
+		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(time.Duration(s.runtime.NodeCount()) * 82 * time.Minute))
 		if strings.Contains(c.GetHeader("Accept"), "application/x-ndjson") {
 			c.Header("Content-Type", "application/x-ndjson")
 			c.Header("Cache-Control", "no-cache")

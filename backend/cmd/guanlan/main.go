@@ -51,6 +51,11 @@ func run() error {
 		return err
 	}
 	runner.PublicHost = cfg.RuntimePublicHost
+	for _, node := range cfg.DockerNodes {
+		if err := runner.AddNode(node.name, node.socket, node.host); err != nil {
+			return err
+		}
+	}
 	reconcile := func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()

@@ -1,16 +1,14 @@
 import { expect, it } from 'vitest'
-import { difficultyBands, difficulties, difficultyLabel, difficultyLevels, setDifficulties } from '../src/stores/difficulties'
+import { difficultyLabel, difficultyLevels, difficultyOptionsFor, setDifficulties } from '../src/stores/difficulties'
 
-it('keeps each baseline centered between its two offsets', () => {
- setDifficulties({ EASY: '简单', MEDIUM: '中等', HARD: '困难' })
- expect(difficultyLevels.value).toHaveLength(9)
- for (const { code, anchor, name } of difficultyBands) {
-  expect(difficultyLabel(code)).toBe(`${anchor} 级 · ${name}`)
-  expect(difficultyLabel(`${code}-1`)).toBe(`${anchor - 1} 级 · ${name}偏低`)
-  expect(difficultyLabel(`${code}+1`)).toBe(`${anchor + 1} 级 · ${name}偏高`)
- }
- setDifficulties({ settings: { ...difficulties, 'EASY-1': '入门' }, order: difficultyLevels.value, legacy: { OLD: '历史名称' } })
- expect(difficultyLabel('EASY-1')).toBe('1 级 · 入门')
+it('reads labels and level order from the configuration and clears removed names', () => {
+ expect(difficultyLevels.value).toEqual([])
+ setDifficulties({ settings: { EASY: '入门', MEDIUM: '进阶' }, order: ['EASY', 'MEDIUM'], legacy: { OLD: '历史名称' } })
+ expect(difficultyLabel('MEDIUM')).toBe('2 级 · 进阶')
  expect(difficultyLabel('OLD')).toBe('历史名称')
- expect(difficultyLevels.value).not.toContain('OLD')
+ expect(difficultyOptionsFor()).toEqual(['EASY', 'MEDIUM'])
+ setDifficulties({ settings: {}, order: [] })
+ expect(difficultyOptionsFor()).toEqual([])
+ expect(difficultyLabel('EASY')).toBe('EASY')
+ expect(difficultyLabel('OLD')).toBe('OLD')
 })

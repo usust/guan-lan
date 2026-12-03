@@ -14,6 +14,10 @@ import (
 // publishedEndpoints checks local listeners without depending on public DNS or NAT hairpinning.
 func (m *Manager) publishedEndpoints(ctx context.Context, manifest environment.Manifest, containers map[string]string) ([]Endpoint, error) {
 	host := m.endpointHost()
+	probeHost := m.probeHost
+	if probeHost == "" {
+		probeHost = "127.0.0.1"
+	}
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		endpoints := []Endpoint{}
@@ -40,7 +44,7 @@ func (m *Manager) publishedEndpoints(ctx context.Context, manifest environment.M
 				}
 				endpoints = append(endpoints, Endpoint{Service: s.Key, Port: p.Port, Protocol: p.Protocol, Address: net.JoinHostPort(host, binding[0].HostPort)})
 				if p.Protocol == "tcp" {
-					conn, err := (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(ctx, "tcp4", net.JoinHostPort("127.0.0.1", binding[0].HostPort))
+					conn, err := (&net.Dialer{Timeout: 200 * time.Millisecond}).DialContext(ctx, "tcp4", net.JoinHostPort(probeHost, binding[0].HostPort))
 					if err != nil {
 						ready = false
 					} else {
@@ -66,6 +70,9 @@ func (m *Manager) publishedEndpoints(ctx context.Context, manifest environment.M
 // Prefer the server LAN address for the default local Docker deployment.
 func (m *Manager) endpointHost() string {
 	host := m.PublicHost
+	if m.probeHost != "" {
+		return host
+	}
 	ip := net.ParseIP(host)
 	if host != "" && host != "localhost" && (ip == nil || !ip.IsLoopback()) {
 		return host

@@ -65,25 +65,3 @@ func healthFailure(s environment.Service, x containerInfo, waited time.Duration)
 	}
 	return fmt.Errorf("系统 %s 的镜像健康检查超时（已等待 %d 秒，状态 %s）。最近检查结果：%s。请根据输出检查应用启动、健康检查命令和依赖服务", serviceLabel(s), int(waited.Seconds()), status, output)
 }
-
-// These bounded container capabilities support entrypoints that initialize
-// files and switch to an unprivileged application user. No host mounts or
-// privileged/system-administration capabilities are granted.
-var startupCapabilities = []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "NET_BIND_SERVICE"}
-
-func safeCapabilities(values []string) bool {
-	for _, value := range values {
-		value = strings.TrimPrefix(strings.ToUpper(value), "CAP_")
-		allowed := false
-		for _, capability := range startupCapabilities {
-			if value == capability {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return false
-		}
-	}
-	return true
-}

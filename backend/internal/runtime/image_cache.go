@@ -87,19 +87,26 @@ func rememberImage(temp, engine, architecture, digest, id string) error {
 // ReadyImages reuses verified, immutable image IDs without opening the TAR.
 // A cache miss/deleted image triggers package verification and selective import.
 func (e *Engine) ReadyImages(ctx context.Context, packagePath, expectedSHA, temp string, m environment.Manifest) (map[string]string, error) {
-	engine, err := e.Identity(ctx)
+	host, err := e.host(ctx)
 	if err != nil {
 		return nil, err
 	}
+	selected := m
+	if host.Architecture != "" || m.Architecture == environment.DualArchitecture {
+		selected, err = m.ForArchitecture(host.Architecture)
+		if err != nil {
+			return nil, err
+		}
+	}
 	ids := map[string]string{}
-	for _, image := range m.Images {
-		id, ok, err := e.cachedImage(ctx, temp, engine, m.Architecture, image)
+	for _, image := range selected.Images {
+		id, ok, err := e.cachedImage(ctx, temp, host.ID, selected.Architecture, image)
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
 			progress(ctx, "本机镜像缺失，正在从已验证环境包恢复")
-			return e.importImages(ctx, packagePath, expectedSHA, temp, m, engine)
+			return e.importImages(ctx, packagePath, expectedSHA, temp, m, host)
 		}
 		ids[image.Key] = id
 	}

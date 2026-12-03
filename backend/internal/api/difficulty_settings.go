@@ -20,7 +20,7 @@ type difficultyScale struct {
 }
 
 func readDifficultyScale(ctx context.Context, query func(context.Context, string, ...any) (*sql.Rows, error)) (difficultyScale, error) {
-	scale := difficultyScale{Settings: difficultySettings{}, Legacy: difficultySettings{}}
+	scale := difficultyScale{Settings: difficultySettings{}, Order: []string{}, Legacy: difficultySettings{}}
 	rows, err := query(ctx, "SELECT code,name,position FROM difficulty_catalog ORDER BY position,code")
 	if err != nil {
 		return scale, err

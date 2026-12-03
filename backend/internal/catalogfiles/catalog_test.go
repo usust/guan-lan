@@ -15,7 +15,7 @@ import (
 
 func TestCatalogRoundTrip(t *testing.T) {
 	ctx := context.Background()
-	open := func() (*sql.DB, string) {
+	open := func() (*sql.DB, string, *Store) {
 		t.Helper()
 		dir := t.TempDir()
 		db, err := database.Open(filepath.Join(dir, "test.db"), "test")
@@ -23,13 +23,14 @@ func TestCatalogRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Close() })
-		if err = Initialize(ctx, db, dir); err != nil {
+		store := NewStore(db, dir)
+		if err = store.Refresh(ctx); err != nil {
 			t.Fatal(err)
 		}
-		return db, dir
+		return db, dir, store
 	}
-	source, dir := open()
-	target, _ := open()
+	source, dir, store := open()
+	target, targetDir, _ := open()
 	_, err := source.Exec(`BEGIN;
  INSERT INTO knowledge_points(name,parent_name,position) VALUES('parent',NULL,2),('child','parent',1);
  INSERT INTO question_resources(number,id,created_at,version,manifest_code) VALUES(17,'res',100,2,'legacy-id');
@@ -40,7 +41,7 @@ func TestCatalogRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = Sync(ctx, source, dir); err != nil {
+	if err = store.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 	files := map[string][]byte{}
@@ -62,6 +63,54 @@ func TestCatalogRoundTrip(t *testing.T) {
 		if err != nil || !bytes.Equal(got, file) {
 			t.Fatalf("%s changed in transfer: %v", kind, err)
 		}
+	}
+	// Start with pre-existing files, including an archive pointing at an older resource revision.
+	// Changes to several files must take effect together, even if the archive is invalid.
+	for _, kind := range catalogOrder {
+		if err = os.WriteFile(filepath.Join(targetDir, kind+".yaml"), files[kind], 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restarted := NewStore(target, targetDir)
+	if err = restarted.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	replaceFile := func(kind, before, after string) {
+		t.Helper()
+		data := bytes.Replace(files[kind], []byte(before), []byte(after), 1)
+		if bytes.Equal(files[kind], data) {
+			t.Fatal("fixture does not contain", before)
+		}
+		if err := os.WriteFile(filepath.Join(targetDir, kind+".yaml"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replaceFile("question-resources", "赛题", "从配置读取的题名")
+	replaceFile("activity-archives", "resource_version: 1", "resource_version: 100")
+	if err = restarted.Refresh(ctx); !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted a missing resource version", err)
+	}
+	data, err := Export(ctx, target, "question-resources")
+	if err != nil || !bytes.Equal(data, files["question-resources"]) {
+		t.Fatal("partial reload", err)
+	}
+	replaceFile("activity-archives", "title: 活动", "title: 新的归档")
+	if err = restarted.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for kind, want := range map[string]string{"question-resources": "从配置读取的题名", "activity-archives": "新的归档"} {
+		data, err := Export(ctx, target, kind)
+		if err != nil || !bytes.Contains(data, []byte(want)) {
+			t.Fatal(kind, err)
+		}
+	}
+	for _, kind := range []string{"question-resources", "activity-archives"} {
+		if err = os.WriteFile(filepath.Join(targetDir, kind+".yaml"), files[kind], 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = restarted.Refresh(ctx); err != nil {
+		t.Fatal(err)
 	}
 	// Resources may be restored repeatedly while an archive references a historical version.
 	if err = Import(ctx, target, "question-resources", bytes.NewReader(files["question-resources"])); err != nil {

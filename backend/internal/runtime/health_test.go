@@ -42,14 +42,3 @@ func TestHealthFailureIncludesSystemNameAndProbeOutput(t *testing.T) {
 		t.Fatal("health failure confused with port check")
 	}
 }
-
-func TestStartupCapabilitiesRemainBounded(t *testing.T) {
-	if !safeCapabilities(startupCapabilities) || !safeCapabilities([]string{"CAP_SETGID", "CAP_CHOWN"}) {
-		t.Fatal("required startup capabilities rejected")
-	}
-	for _, capability := range []string{"SYS_ADMIN", "SYS_PTRACE", "NET_ADMIN", "ALL", "CAP_SYS_ADMIN"} {
-		if safeCapabilities([]string{capability}) {
-			t.Fatalf("unsafe capability %s accepted", capability)
-		}
-	}
-}

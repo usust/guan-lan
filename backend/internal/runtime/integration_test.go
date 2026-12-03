@@ -49,6 +49,9 @@ func TestDockerLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	if _, err = db.Exec("INSERT INTO difficulties VALUES('EASY','入门',0)"); err != nil {
+		t.Fatal(err)
+	}
 	for _, user := range []string{"admin", "alice", "bob"} {
 		role := "PLAYER"
 		if user == "admin" {

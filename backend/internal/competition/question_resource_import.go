@@ -28,19 +28,17 @@ type QuestionManifestPreview struct {
 }
 
 func (s *Service) PreviewQuestionManifest(ctx context.Context, resourceID string, data []byte) (QuestionManifestPreview, error) {
-	return s.previewQuestionManifest(ctx, resourceID, data, nil)
+	return s.prepareQuestionResource(ctx, resourceID, data, nil, 0)
 }
 
-func (s *Service) previewQuestionManifest(ctx context.Context, resourceID string, data []byte, archive *questionArchive) (QuestionManifestPreview, error) {
+// A positive instanceVersion selects the saved catalog configuration. Imports
+// preview the uploaded manifest, as do legacy instances with no saved config.
+func (s *Service) prepareQuestionResource(ctx context.Context, resourceID string, data []byte, archive *questionArchive, instanceVersion int) (QuestionManifestPreview, error) {
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return QuestionManifestPreview{}, err
 	}
 	defer tx.Rollback()
-	difficulties, err := queryManifestDifficulties(ctx, tx.QueryContext)
-	if err != nil {
-		return QuestionManifestPreview{}, err
-	}
 	var current *QuestionResourceContent
 	var version int
 	if resourceID != "" {
@@ -53,13 +51,25 @@ func (s *Service) previewQuestionManifest(ctx context.Context, resourceID string
 		}
 		current, version = &x.QuestionResourceContent, x.Version
 	}
-	content, err := parseQuestionManifest(data, difficulties, current)
-	if err != nil {
-		return QuestionManifestPreview{}, err
+	if instanceVersion != 0 && version != instanceVersion {
+		return QuestionManifestPreview{}, ErrResourceConflict
 	}
+	var content QuestionResourceContent
 	warnings := []string{}
-	if err = content.resolveTaxonomy(ctx, tx, &warnings); err != nil {
-		return QuestionManifestPreview{}, err
+	if instanceVersion > 0 && current.Config != nil {
+		content = *current
+	} else {
+		difficulties, err := queryManifestDifficulties(ctx, tx.QueryContext)
+		if err != nil {
+			return QuestionManifestPreview{}, err
+		}
+		content, err = parseQuestionManifest(data, difficulties, current)
+		if err != nil {
+			return QuestionManifestPreview{}, err
+		}
+		if err = content.resolveTaxonomy(ctx, tx, &warnings); err != nil {
+			return QuestionManifestPreview{}, err
+		}
 	}
 	cfg := content.Config
 	checks := []ManifestFileCheck{}

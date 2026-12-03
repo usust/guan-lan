@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -46,6 +47,41 @@ func TestWrapDockerArchiveRejectsInvalidInput(t *testing.T) {
 			var dst bytes.Buffer
 			if err := WrapDockerArchive(bytes.NewReader(archive(t, members...)), &dst); err == nil {
 				t.Fatal("accepted invalid archive")
+			}
+		})
+	}
+}
+
+func TestDualDockerSaveValidatesEachVariant(t *testing.T) {
+	const entries = `[{"Config":"a.json","RepoTags":["example:1"],"Layers":["one"]},{"Config":"b.json","RepoTags":["example:1"],"Layers":["two"]}]`
+	for _, tc := range []struct {
+		name, architecture, entries string
+		valid                       bool
+	}{
+		{"dual", "arm64", entries, true}, {"duplicate architecture", "amd64", entries, false}, {"unrelated image", "arm64", strings.Replace(entries, "example:1", "other:1", 1), false}, {"missing layer", "arm64", strings.Replace(entries, "two", "missing", 1), false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := archive(t, member{"a.json", []byte(`{"architecture":"amd64","os":"linux"}`), 0}, member{"b.json", []byte(fmt.Sprintf(`{"architecture":%q,"os":"linux"}`, tc.architecture)), 0}, member{"one", []byte("one"), 0}, member{"two", []byte("two"), 0}, member{"manifest.json", []byte(tc.entries), 0})
+			var dst bytes.Buffer
+			err := WrapDockerArchive(bytes.NewReader(raw), &dst)
+			if !tc.valid {
+				if err == nil {
+					t.Fatal("invalid variants accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := Inspect(bytes.NewReader(dst.Bytes()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = m.CheckVariantFiles(bytes.NewReader(dst.Bytes())); err != nil {
+				t.Fatal(err)
+			}
+			m.Images[0].File, m.Images[0].ARM64.File = m.Images[0].ARM64.File, m.Images[0].File
+			if err = m.CheckVariantFiles(bytes.NewReader(dst.Bytes())); err == nil {
+				t.Fatal("swapped architecture declarations accepted")
 			}
 		})
 	}

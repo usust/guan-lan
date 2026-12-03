@@ -23,7 +23,7 @@ func (s *Service) PreviewQuestionArchive(ctx context.Context, resourceID string,
 	if err != nil {
 		return QuestionManifestPreview{}, err
 	}
-	return s.previewQuestionManifest(ctx, resourceID, data, archive)
+	return s.prepareQuestionResource(ctx, resourceID, data, archive, 0)
 }
 
 func readQuestionArchive(ctx context.Context, src io.ReaderAt, size int64, forInstance bool) (*questionArchive, []byte, error) {

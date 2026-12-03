@@ -84,13 +84,74 @@ func Inspect(r io.Reader) (Manifest, error) {
 	if err != nil {
 		return empty, err
 	}
+	expected := len(m.Images)
 	for _, im := range m.Images {
+		if im.ARM64 != nil {
+			expected++
+			if digests[im.ARM64.File] != im.ARM64.SHA256 {
+				return empty, fmt.Errorf("arm64 镜像 %s 缺失或摘要不匹配", im.Key)
+			}
+		}
 		if digests[im.File] != im.SHA256 {
 			return empty, fmt.Errorf("镜像 %s 缺失或 SHA256 不匹配", im.Key)
 		}
 	}
-	if len(digests) != len(m.Images) {
+	if len(digests) != expected {
 		return empty, fmt.Errorf("存在未在 manifest.yaml 声明的镜像")
 	}
 	return m, nil
+}
+
+// CheckVariantFiles checks the architecture declarations in a prepackaged v2 TAR.
+// Digests and paths have already been checked by Inspect. Only single-image
+// Docker archives can be passed through the runtime tag sanitizer.
+func (m Manifest) CheckVariantFiles(src interface {
+	io.ReaderAt
+	io.ReadSeeker
+}) error {
+	if m.FormatVersion != 2 {
+		return nil
+	}
+	if _, err := src.Seek(0, 0); err != nil {
+		return err
+	}
+	wanted := map[string]string{}
+	for _, im := range m.Images {
+		wanted[im.File] = "amd64"
+		wanted[im.ARM64.File] = "arm64"
+	}
+	tr := tar.NewReader(src)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		arch, ok := wanted[h.Name]
+		if !ok {
+			continue
+		}
+		offset, err := src.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return err
+		}
+		a, err := scanImageArchive(io.NewSectionReader(src, offset, h.Size))
+		if err != nil {
+			return err
+		}
+		vs, _, original, err := a.variants()
+		if err != nil {
+			return err
+		}
+		if !original || len(vs) != 1 || vs[arch].Config == "" {
+			return fmt.Errorf("%s 须包含单一的 linux/%s Docker 镜像", h.Name, arch)
+		}
+		delete(wanted, h.Name)
+	}
+	if len(wanted) != 0 {
+		return fmt.Errorf("环境包缺少架构版本")
+	}
+	return nil
 }

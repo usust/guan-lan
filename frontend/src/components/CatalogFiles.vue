@@ -5,7 +5,7 @@ import { errorMessage, request } from '../api'
 import { loadDifficulties } from '../stores/difficulties'
 
 const catalogs = [
-  { kind: 'question-attributes', label: '题目属性配置', action: '合并题型和知识点，更新同名条目的层级、顺序及难度名称。' },
+  { kind: 'question-attributes', label: '题目属性配置', action: '替换全部题型、知识点和难度配置。文件须包含正在使用的题目属性。' },
   { kind: 'question-resources', label: '赛题资源目录', action: '替换完整赛题资源目录及版本记录。现有归档和实例引用的版本必须在文件中。' },
   { kind: 'activity-archives', label: '竞赛与练习集', action: '替换全部活动归档和用题记录。跨平台恢复时，请先导入对应的赛题资源目录。' },
 ] as const

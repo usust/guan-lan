@@ -420,6 +420,27 @@ func (s *Server) validatePackageUpload(u *packageUpload, owner string) error {
 	return nil
 }
 
+// Check available space throughout streaming writes. Two variants may share large
+// layers in the input that need separate copies in the normalized package.
+type packageDiskWriter struct {
+	file      *os.File
+	reserve   uint64
+	remaining int
+}
+
+func (w *packageDiskWriter) Write(b []byte) (int, error) {
+	if len(b) > w.remaining {
+		quota := max(1<<20, len(b))
+		if err := storage.CheckDiskBudget(w.file.Name(), uint64(quota), w.reserve); err != nil {
+			return 0, err
+		}
+		w.remaining = quota
+	}
+	n, err := w.file.Write(b)
+	w.remaining -= n
+	return n, err
+}
+
 // Normalize an uploaded TAR or Docker-save image and retain the validated package.
 func (s *Server) preparePackageFile(f *os.File, filename, target string) (*environment.Manifest, string, error) {
 	source := f.Name()
@@ -442,6 +463,11 @@ func (s *Server) preparePackageFile(f *os.File, filename, target string) (*envir
 	}
 	hash := sha256.New()
 	manifest, err := environment.Inspect(io.TeeReader(f, hash))
+	if err == nil {
+		if err = manifest.CheckVariantFiles(f); err != nil {
+			return nil, "", fmt.Errorf("环境包架构校验失败：%w", err)
+		}
+	}
 	if err != nil {
 		// A Docker-save TAR has no platform manifest. Wrap it without changing
 		// the resumable source, so interruption and retries remain safe.
@@ -453,7 +479,7 @@ func (s *Server) preparePackageFile(f *os.File, filename, target string) (*envir
 			return nil, "", createErr
 		}
 		defer os.Remove(converted.Name())
-		err = environment.WrapDockerArchive(f, converted)
+		err = environment.WrapDockerArchive(f, &packageDiskWriter{file: converted, reserve: s.config.MinFreeBytes})
 		closeErr := converted.Close()
 		if err != nil {
 			return nil, "", fmt.Errorf("环境包校验失败：%w", err)

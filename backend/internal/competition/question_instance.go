@@ -26,16 +26,16 @@ type InstanceBundle struct {
 }
 
 func (s *Service) ReadInstanceBundle(ctx context.Context, resource string, version int, src io.ReaderAt, size int64) (*InstanceBundle, error) {
+	if version < 1 {
+		return nil, ErrResourceConflict
+	}
 	archive, data, err := readQuestionArchive(ctx, src, size, true)
 	if err != nil {
 		return nil, err
 	}
-	preview, err := s.previewQuestionManifest(ctx, resource, data, archive)
+	preview, err := s.prepareQuestionResource(ctx, resource, data, archive, version)
 	if err != nil {
 		return nil, err
-	}
-	if preview.Version != version {
-		return nil, ErrResourceConflict
 	}
 	x := preview.Content
 	cfg := x.Config

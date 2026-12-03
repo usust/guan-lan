@@ -27,10 +27,15 @@ const eligibleSets = computed(() => sets.value.filter(set =>
   !items.value.some(item => item.set_id === set.id) &&
   (set.status === 'CLOSED' || (set.status === 'PUBLISHED' && set.ends_at <= Date.now())),
 ))
-const emptyForm = (): ArchiveInput => ({
-  set_id: '', title: '', kind: 'COMPETITION', starts_at: 0, ends_at: 0, organizer: '', notes: '', questions: [],
+type ArchiveDraft = Omit<ArchiveInput, 'kind' | 'starts_at' | 'ends_at'> & {
+  kind?: ArchiveInput['kind']
+  starts_at?: string
+  ends_at?: string
+}
+const emptyForm = (): ArchiveDraft => ({
+  set_id: '', title: '', organizer: '', notes: '', questions: [],
 })
-const form = ref<ArchiveInput>(emptyForm())
+const form = ref<ArchiveDraft>(emptyForm())
 const resources = ref<QuestionResource[]>([])
 const linkDialog = ref(false)
 const linkQuestion = ref<ArchivedQuestion>()
@@ -87,8 +92,13 @@ async function save() {
       formError.value = '请选择已结束或已关闭的活动'
       return
     }
+    if (!form.value.kind) {
+      formError.value = '请选择活动类型'
+      return
+    }
     const saved = await catalogApi.createArchive({
       ...form.value,
+      kind: form.value.kind,
       set_id: mode.value === 'platform' ? form.value.set_id : '',
       questions: mode.value === 'platform' ? [] : form.value.questions,
       starts_at: Number(form.value.starts_at || 0),

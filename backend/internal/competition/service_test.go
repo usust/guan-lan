@@ -26,6 +26,11 @@ func setup(t *testing.T) (*Service, context.Context) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	if _, err = db.Exec(`INSERT INTO question_types(name) VALUES('WEB'),('PWN'),('逆向');
+		INSERT INTO manifest_difficulty_numbers(number,code) VALUES(1,'EASY'),(2,'MEDIUM'),(3,'HARD');
+		INSERT INTO difficulties SELECT code,name,position FROM default_difficulty_levels ORDER BY position`); err != nil {
+		t.Fatal(err)
+	}
 	for _, id := range []string{"admin", "alice", "bob"} {
 		role := "PLAYER"
 		if id == "admin" {

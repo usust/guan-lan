@@ -98,8 +98,12 @@ function apply() {
           <el-descriptions-item label="服务 ID">{{ service.id || '未分配' }}</el-descriptions-item>
           <el-descriptions-item label="内部服务标识">{{ service.key }}</el-descriptions-item>
           <el-descriptions-item label="镜像标识">{{ service.image }}</el-descriptions-item>
-          <el-descriptions-item label="镜像归档路径">{{ image?.file }}</el-descriptions-item>
-          <el-descriptions-item label="镜像 SHA256">{{ image?.sha256 }}</el-descriptions-item>
+          <el-descriptions-item :label="image?.arm64 ? 'AMD64 归档路径' : '镜像归档路径'">{{ image?.file }}</el-descriptions-item>
+          <el-descriptions-item :label="image?.arm64 ? 'AMD64 SHA256' : '镜像 SHA256'">{{ image?.sha256 }}</el-descriptions-item>
+          <template v-if="image?.arm64">
+            <el-descriptions-item label="ARM64 归档路径">{{ image.arm64.file }}</el-descriptions-item>
+            <el-descriptions-item label="ARM64 SHA256">{{ image.arm64.sha256 }}</el-descriptions-item>
+          </template>
         </el-descriptions>
       </details>
     </el-form>

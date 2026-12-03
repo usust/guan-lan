@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"guanlan/internal/auth"
+	"guanlan/internal/catalogfiles"
 	dockerruntime "guanlan/internal/runtime"
 	"guanlan/internal/storage"
 )
@@ -30,8 +32,7 @@ type Config struct {
 type Server struct {
 	resetMu      sync.RWMutex
 	settingsMu   sync.Mutex
-	catalogMu    sync.Mutex
-	catalogReady bool
+	catalogs     *catalogfiles.Store
 	uploadLocks  sync.Map
 	auth         *auth.Service
 	root         *storage.Root
@@ -53,7 +54,8 @@ func New(service *auth.Service, root *storage.Root, cfg Config) *gin.Engine {
 	if s.runtime == nil {
 		s.runtime, _ = dockerruntime.NewManager(service.DB, root.Path, root.PlatformID, cfg.DockerEndpoint)
 	}
-	if err := s.syncCatalogs(context.Background()); err != nil {
+	s.catalogs = catalogfiles.NewStore(service.DB, filepath.Join(root.Path, "config"))
+	if err := s.catalogs.Refresh(context.Background()); err != nil {
 		log.Printf("initialize catalog files: %v", err)
 	}
 	r := gin.New()
@@ -61,7 +63,7 @@ func New(service *auth.Service, root *storage.Root, cfg Config) *gin.Engine {
 	r.Use(func(c *gin.Context) {
 		c.Next()
 		if c.Request.Method != "GET" && c.Request.Method != "HEAD" && c.Writer.Status() < 400 {
-			if err := s.syncCatalogs(context.Background()); err != nil {
+			if err := s.catalogs.Flush(context.Background()); err != nil {
 				log.Printf("sync catalog files: %v", err)
 			}
 		}
@@ -124,7 +126,7 @@ func New(service *auth.Service, root *storage.Root, cfg Config) *gin.Engine {
 	v := r.Group("/api/v1")
 	v.GET("/health", func(c *gin.Context) { ok(c, 200, gin.H{"status": "ok"}) })
 	v.GET("/platform", s.publicPlatformSettings)
-	v.GET("/difficulties", s.difficultySettings)
+	v.GET("/difficulties", s.loadCatalogs, s.difficultySettings)
 	v.POST("/auth/login", s.login)
 	v.POST("/auth/register", s.register)
 	secured := v.Group("")
@@ -149,12 +151,15 @@ func New(service *auth.Service, root *storage.Root, cfg Config) *gin.Engine {
 	admin.GET("/system", s.system)
 	admin.POST("/system/reset", s.resetSystem)
 	admin.POST("/system/reset/instances", s.resetInstances)
-	admin.GET("/difficulty-settings", s.difficultySettings)
-	admin.PUT("/difficulty-settings", s.saveDifficultySettings)
+	catalogAdmin := admin.Group("", s.loadCatalogs)
+	s.registerTaxonomy(catalogAdmin)
+	s.registerQuestionResources(catalogAdmin)
+	catalogAdmin.GET("/difficulty-settings", s.difficultySettings)
+	catalogAdmin.PUT("/difficulty-settings", s.saveDifficultySettings)
 	admin.GET("/platform-settings", s.platformSettings)
 	admin.PUT("/platform-settings", s.savePlatformSettings)
-	admin.GET("/platform-settings/catalogs/:kind", s.catalogFile)
-	admin.POST("/platform-settings/catalogs/:kind", s.catalogFile)
+	catalogAdmin.GET("/platform-settings/catalogs/:kind", s.catalogFile)
+	catalogAdmin.POST("/platform-settings/catalogs/:kind", s.catalogFile)
 	admin.GET("/users", func(c *gin.Context) {
 		items, err := s.auth.Users(c.Request.Context())
 		if err != nil {

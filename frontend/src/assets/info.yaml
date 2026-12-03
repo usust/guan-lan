@@ -6,7 +6,7 @@ general:
   name: "赛题名称示例" # 必填，请替换为实际名称。
   note: ""
   category: null # 填写已有题型的完整路径，如 AI安全/Agent，也可填写题型名称。
-  difficulty: 2 # 填写 1–9 级，2=简单、5=中等、8=困难，各有上下一级。未设置填 null。
+  difficulty: null # 可填写题目属性配置中的难度等级。
   author: null
   tags: []
   version: "1.0.0"

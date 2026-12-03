@@ -42,16 +42,28 @@ func Merge(base, added Manifest) (Manifest, map[string]string, error) {
 	usedPaths := map[string]bool{}
 	for _, im := range base.Images {
 		usedPaths[im.File] = true
+		if im.ARM64 != nil {
+			usedPaths[im.ARM64.File] = true
+		}
 	}
 	for _, im := range added.Images {
 		key := unique(im.Key, images)
 		imageKeys[im.Key] = key
-		file := "images/" + key + ".tar"
-		for n := 2; usedPaths[file]; n++ {
-			file = fmt.Sprintf("images/%s-%d.tar", key, n)
+		allocate := func(prefix, old string) string {
+			file := "images/" + prefix + ".tar"
+			for n := 2; usedPaths[file]; n++ {
+				file = fmt.Sprintf("images/%s-%d.tar", prefix, n)
+			}
+			usedPaths[file] = true
+			paths[old] = file
+			return file
 		}
-		usedPaths[file] = true
-		paths[im.File] = file
+		file := allocate(key, im.File)
+		if im.ARM64 != nil {
+			v := *im.ARM64
+			v.File = allocate(key+"-arm64", v.File)
+			im.ARM64 = &v
+		}
 		im.Key = key
 		im.File = file
 		result.Images = append(result.Images, im)
@@ -99,6 +111,9 @@ func WriteMerged(dst io.Writer, manifest Manifest, base, added io.Reader, addedP
 	wanted := map[string]bool{}
 	for _, im := range manifest.Images {
 		wanted[im.File] = true
+		if im.ARM64 != nil {
+			wanted[im.ARM64.File] = true
+		}
 	}
 	seen := map[string]bool{}
 	for i, src := range []io.Reader{base, added} {

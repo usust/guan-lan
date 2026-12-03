@@ -1,12 +1,10 @@
 package api
 
 import (
-	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -18,7 +16,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"guanlan/internal/auth"
 	"guanlan/internal/competition"
-	"guanlan/internal/environment"
 	"guanlan/internal/storage"
 )
 
@@ -58,8 +55,6 @@ func bindCompetition(c *gin.Context, input any) bool {
 	return true
 }
 func (s *Server) registerCompetitions(secured, admin *gin.RouterGroup) {
-	s.registerTaxonomy(admin)
-	s.registerQuestionResources(admin)
 	admin.GET("/questions", func(c *gin.Context) {
 		items, err := s.competitions().ListLibrary(c.Request.Context())
 		if err != nil {
@@ -163,7 +158,7 @@ func (s *Server) registerCompetitions(secured, admin *gin.RouterGroup) {
 						fail(c, 503, "RUNTIME_UNAVAILABLE", "Docker Socket 配置无效")
 						return
 					}
-					service.RuntimeEngineID, err = s.runtime.Engine.Identity(c.Request.Context())
+					service.RuntimeEngineID, err = s.runtime.VerificationIdentity(c.Request.Context())
 					if err != nil {
 						runtimeError(c, err)
 						return
@@ -340,27 +335,25 @@ func (s *Server) uploadPackage(c *gin.Context) {
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	sum := sha256.New()
-	m, err := environment.Inspect(io.TeeReader(c.Request.Body, io.MultiWriter(f, sum)))
-	if err != nil {
-		fail(c, 400, "INVALID_PACKAGE", "环境包校验失败："+err.Error())
+	if _, err = io.Copy(&packageDiskWriter{file: f, reserve: s.config.MinFreeBytes}, c.Request.Body); err != nil {
+		handleError(c, err)
 		return
 	}
 	if err = f.Sync(); err != nil {
 		handleError(c, err)
 		return
 	}
-	if err = f.Close(); err != nil {
+	if _, err = f.Seek(0, 0); err != nil {
 		handleError(c, err)
 		return
 	}
 	name := auth.RandomToken() + ".tar"
 	target := filepath.Join(s.root.Path, "uploads/packages", name)
-	if err = os.Rename(f.Name(), target); err != nil {
-		handleError(c, err)
+	m, digest, err := s.preparePackageFile(f, "", target)
+	if err != nil {
+		fail(c, 400, "INVALID_PACKAGE", err.Error())
 		return
 	}
-	m.AssignServiceIDs(fmt.Sprintf("%x", sum.Sum(nil)))
 	if c.Param("id") == "" {
 		token := auth.RandomToken()
 		env, marshalErr := json.Marshal(m)
@@ -369,17 +362,17 @@ func (s *Server) uploadPackage(c *gin.Context) {
 			handleError(c, marshalErr)
 			return
 		}
-		_, err = s.auth.DB.ExecContext(c.Request.Context(), "INSERT INTO staged_packages(token,actor_id,environment_json,package_path,package_sha256,expires_at) VALUES(?,?,?,?,?,?)", token, actor(c), string(env), name, fmt.Sprintf("%x", sum.Sum(nil)), time.Now().Add(24*time.Hour).UnixMilli())
+		_, err = s.auth.DB.ExecContext(c.Request.Context(), "INSERT INTO staged_packages(token,actor_id,environment_json,package_path,package_sha256,expires_at) VALUES(?,?,?,?,?,?)", token, actor(c), string(env), name, digest, time.Now().Add(24*time.Hour).UnixMilli())
 		if err != nil {
 			_ = os.Remove(target)
 			handleError(c, err)
 			return
 		}
-		ok(c, 200, gin.H{"package_token": token, "environment": m, "package_sha256": fmt.Sprintf("%x", sum.Sum(nil))})
+		ok(c, 200, gin.H{"package_token": token, "environment": m, "package_sha256": digest})
 		return
 	}
 	paths := s.packagePaths(c.Param("id"))
-	if err = s.competitions().AttachPackage(c.Request.Context(), actor(c), c.Param("id"), c.Param("question"), version, m, name, fmt.Sprintf("%x", sum.Sum(nil))); err != nil {
+	if err = s.competitions().AttachPackage(c.Request.Context(), actor(c), c.Param("id"), c.Param("question"), version, *m, name, digest); err != nil {
 		_ = os.Remove(target)
 		competitionError(c, err)
 		return

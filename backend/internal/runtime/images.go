@@ -19,13 +19,13 @@ import (
 // Import checks the stored package again, replaces repository tags, and
 // addresses images by the digest of their actual configuration, never a tag.
 func (e *Engine) Import(ctx context.Context, packagePath, expectedSHA, temp string, m environment.Manifest) (map[string]string, error) {
-	engine, err := e.Identity(ctx)
+	host, err := e.host(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return e.importImages(ctx, packagePath, expectedSHA, temp, m, engine)
+	return e.importImages(ctx, packagePath, expectedSHA, temp, m, host)
 }
-func (e *Engine) importImages(ctx context.Context, packagePath, expectedSHA, temp string, m environment.Manifest, engine string) (map[string]string, error) {
+func (e *Engine) importImages(ctx context.Context, packagePath, expectedSHA, temp string, m environment.Manifest, host engineHost) (map[string]string, error) {
 	f, err := os.Open(packagePath)
 	if err != nil {
 		return nil, fmt.Errorf("读取环境包失败: %w", err)
@@ -48,6 +48,12 @@ func (e *Engine) importImages(ctx context.Context, packagePath, expectedSHA, tem
 	}
 	if !environment.SamePackageImages(inspected, m) {
 		return nil, fmt.Errorf("配置与已上传环境包不一致，请重新上传")
+	}
+	if host.Architecture != "" || m.Architecture == environment.DualArchitecture {
+		m, err = m.ForArchitecture(host.Architecture)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if _, err = f.Seek(0, 0); err != nil {
 		return nil, err
@@ -76,7 +82,7 @@ func (e *Engine) importImages(ctx context.Context, packagePath, expectedSHA, tem
 			continue
 		}
 		progress(ctx, "解包并导入镜像 "+im.Key)
-		if id, ok, err := e.cachedImage(ctx, temp, engine, m.Architecture, im); err != nil {
+		if id, ok, err := e.cachedImage(ctx, temp, host.ID, m.Architecture, im); err != nil {
 			return nil, err
 		} else if ok {
 			ids[im.Key] = id
@@ -115,7 +121,7 @@ func (e *Engine) importImages(ctx context.Context, packagePath, expectedSHA, tem
 			return nil, fmt.Errorf("镜像 %s 架构与环境配置不一致", im.Key)
 		}
 		progress(ctx, "镜像 "+im.Key+" 导入和架构检查通过")
-		if err = rememberImage(temp, engine, m.Architecture, im.SHA256, info.ID); err != nil {
+		if err = rememberImage(temp, host.ID, m.Architecture, im.SHA256, info.ID); err != nil {
 			return nil, err
 		}
 		ids[im.Key] = info.ID

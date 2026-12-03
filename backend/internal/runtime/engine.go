@@ -62,18 +62,27 @@ func (e *Engine) send(ctx context.Context, method, path string, r io.Reader, con
 	return err
 }
 func (e *Engine) Identity(ctx context.Context) (string, error) {
-	var info struct {
-		ID           string
-		OSType       string
-		Architecture string
-	}
+	info, err := e.host(ctx)
+	return info.ID, err
+}
+
+type engineHost struct{ ID, OSType, Architecture string }
+
+func (e *Engine) host(ctx context.Context) (engineHost, error) {
+	var info engineHost
 	if err := e.call(ctx, "GET", "/info", nil, &info); err != nil {
-		return "", err
+		return info, err
 	}
 	if info.ID == "" || info.OSType != "linux" {
-		return "", fmt.Errorf("容器题需要 Linux Docker Engine")
+		return info, fmt.Errorf("容器题需要 Linux Docker Engine")
 	}
-	return info.ID, nil
+	switch info.Architecture {
+	case "x86_64":
+		info.Architecture = "amd64"
+	case "aarch64":
+		info.Architecture = "arm64"
+	}
+	return info, nil
 }
 func filter(labels map[string]string) string {
 	var list []string
@@ -108,7 +117,6 @@ type containerInfo struct {
 	HostConfig struct {
 		Privileged  bool
 		NetworkMode string
-		CapAdd      []string
 		CapDrop     []string
 		SecurityOpt []string
 		Memory      int64

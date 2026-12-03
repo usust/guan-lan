@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { difficultyOptionsFor, difficultyLabel, difficulties, difficultyLevels, loadDifficulties } from '../stores/difficulties'
+import { difficultyOptionsFor, difficultyLabel, difficultyLevels, loadDifficulties } from '../stores/difficulties'
 import KnowledgePointSelect from '../components/KnowledgePointSelect.vue'
 import type { KnowledgePoint } from '../knowledgePoints'
 import { questionTypeTree, typeDescendants, type QuestionTypeEntry } from '../questionTypes'
@@ -8,6 +8,7 @@ import { legacyAttachmentBlob } from '../attachmentDownload'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { CircleCheck, Loading, Warning } from '@element-plus/icons-vue'
 import AttachmentUploader from '../components/AttachmentUploader.vue'
 import { copyEditorValue, equalEditorValue } from '../editorSnapshot'
 import { api, errorMessage, request, type StagedPackage } from '../api'
@@ -39,9 +40,12 @@ const loading = ref(false)
 const busy = ref(false)
 const attachmentUploading = ref(false)
 const runtimeBusy = ref('')
-const startup = ref<{ id: string; stage: number; elapsed: number; message: string; state: 'running' | 'success' | 'error' } | null>(null)
-let startupTimer: ReturnType<typeof setInterval> | undefined
-onUnmounted(() => clearInterval(startupTimer))
+const startup = ref<{ id: string; stage: number; message: string; state: 'running' | 'success' | 'error' } | null>(null)
+watch(() => startup.value?.state, (state, _, onCleanup) => {
+  if (state !== 'success') return
+  const timer = window.setTimeout(() => { startup.value = null }, 1600)
+  onCleanup(() => window.clearTimeout(timer))
+})
 const serviceEditor = ref<{ question: Challenge; index: number } | null>(null)
 function applyServiceEdit(environment: EnvironmentManifest) {
   const q = serviceEditor.value!.question
@@ -152,7 +156,7 @@ async function load() {
   subtaskEditor.value = null
   loading.value = true; error.value = ''; editorTab.value = 'basic'
   if (route.path === '/admin/questions/new') {
-    accept({ id: '', library: true, title: '新题目', description: '', status: 'DRAFT', starts_at: 0, ends_at: 253402300799000, version: 0, questions: [{ id: '', title: '新题目', description: '', category: 'WEB', tags: [], difficulty: difficulties.MEDIUM ? 'MEDIUM' : (difficultyLevels.value[0] ?? ''), environment: null, package_validated: false, subtasks: [] }] }); loading.value = false; return
+    accept({ id: '', library: true, title: '新题目', description: '', status: 'DRAFT', starts_at: 0, ends_at: 253402300799000, version: 0, questions: [{ id: '', title: '新题目', description: '', category: '', tags: [], difficulty: '', environment: null, package_validated: false, subtasks: [] }] }); loading.value = false; return
   }
   try {
     accept((await api.set(props.questionId ?? String(route.params.id))).set)
@@ -383,27 +387,29 @@ async function loadAfterFailedVerification() {
 }
 async function changeRuntime(q: Subtask, start: boolean) {
   if (busy.value) return
-  busy.value = true; runtimeBusy.value = q.id; error.value = ''
+  busy.value = true; error.value = ''
   try {
     if (start) {
-      startup.value = { id: q.id, stage: 0, elapsed: 0, message: '正在检查运行条件', state: 'running' }
-      const startedAt = Date.now()
-      startupTimer = setInterval(() => { if (startup.value) startup.value.elapsed = Math.floor((Date.now() - startedAt) / 1000) }, 1000)
+      startup.value = { id: q.id, stage: 0, message: '正在检查运行条件', state: 'running' }
       instances.value[q.id] = await api.startRuntime(q.id, event => {
         if (!startup.value || event.type !== 'progress') return
         const stage = startupStage(event.message)
         if (stage !== undefined) startup.value.stage = Math.max(startup.value.stage, stage)
         startup.value.message = event.message.startsWith('等待系统') ? event.message : startupStages[startup.value.stage]!
       })
-      startup.value.stage = 5; startup.value.state = 'success'; startup.value.message = '系统已就绪，可以访问'
+      startup.value.state = 'success'; startup.value.message = '环境启动完成'
+    } else {
+      runtimeBusy.value = q.id
+      if (startup.value?.id === q.id) startup.value = null
+      await api.stopRuntime(q.id)
+      instances.value[q.id] = { state: 'STOPPED', endpoints: [] }
     }
-    else { await api.stopRuntime(q.id); instances.value[q.id] = { state: 'STOPPED', endpoints: [] }; if (startup.value?.id === q.id) startup.value = null }
     await syncRuntimeInstances()
   } catch (e) {
     error.value = errorMessage(e)
-    if (start && startup.value) { startup.value.state = 'error'; startup.value.message = error.value }
+    if (start && startup.value?.state === 'running') { startup.value.state = 'error'; startup.value.message = error.value }
   }
-  finally { clearInterval(startupTimer); busy.value = false; runtimeBusy.value = '' }
+  finally { busy.value = false; runtimeBusy.value = '' }
 }
 async function submit(id: string) {
   if (busy.value || !flags.value[id]) return
@@ -635,16 +641,18 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
                 <el-progress :percentage="runtimePercent(t.id)" :show-text="false" :stroke-width="4" :color="runtimeRemaining(t.id) <= 300000 ? '#e6a23c' : '#226953'" />
               </div>
               <div class="subtask-environment-controls button-row runtime-toolbar">
-                <el-button type="primary" :disabled="busy || !accepting || runtimeRunning(t.id)" :loading="runtimeBusy === t.id" @click="changeRuntime(t, true)">启动</el-button>
-                <el-button :disabled="busy || !instances[t.id]?.id" @click="changeRuntime(t, false)">停止</el-button>
-                <div v-if="startup?.id === t.id" class="runtime-startup-progress" :class="`is-${startup.state}`" role="status" aria-live="polite">
-                  <div class="runtime-startup-line">
-                    <span class="runtime-startup-label">{{ startup.state === 'success' ? '已就绪' : startup.state === 'error' ? '启动未完成' : startupStages[startup.stage] }}</span>
-                    <span class="runtime-startup-time">{{ startup.state === 'running' ? `阶段 ${startup.stage + 1}/${startupStages.length} · 已等待 ${startup.elapsed} 秒` : `耗时 ${startup.elapsed} 秒` }}</span>
+                <el-button type="primary" :disabled="busy || !accepting || runtimeRunning(t.id)" @click="changeRuntime(t, true)">启动</el-button>
+                <el-button type="danger" plain title="销毁后，环境内保存的文件将被删除" :disabled="busy || !instances[t.id]?.id" :loading="runtimeBusy === t.id" @click="changeRuntime(t, false)">销毁</el-button>
+                <Transition name="runtime-feedback">
+                  <div v-if="startup?.id === t.id" class="runtime-feedback" :class="`is-${startup.state}`" role="status" :title="startup.message">
+                    <el-icon aria-hidden="true">
+                      <Loading v-if="startup.state === 'running'" />
+                      <CircleCheck v-else-if="startup.state === 'success'" />
+                      <Warning v-else />
+                    </el-icon>
+                    <span :class="{ 'visually-hidden': startup.state !== 'error' }">{{ startup.message }}</span>
                   </div>
-                  <el-progress v-if="startup.state === 'running'" :percentage="Math.round(startup.stage / (startupStages.length - 1) * 100)" :show-text="false" :stroke-width="3" color="#226953" />
-                  <p v-if="startup.state === 'error'" class="runtime-startup-error">{{ startup.message }}</p>
-                </div>
+                </Transition>
               </div>
             </div>
               </div>
@@ -750,17 +758,17 @@ onMounted(async () => { try { await loadDifficulties() } catch (e) { ElMessage.e
 .runtime-toolbar.subtask-environment-controls { align-self: stretch; align-items: center; flex-wrap: wrap; gap: 10px; }
 .runtime-endpoint { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; }
 .runtime-endpoint-label { color: var(--muted); font-size: 12px; white-space: nowrap; }
-.runtime-startup-progress { min-width: 220px; max-width: 480px; flex: 1; margin-left: 6px; font-size: 12px; line-height: 1.5; }
-.runtime-startup-line { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
-.runtime-startup-label { color: var(--el-text-color-regular); font-weight: 500; }
-.runtime-startup-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.runtime-startup-progress :deep(.el-progress) { margin-top: 5px; }
-.runtime-startup-progress.is-success { flex: 0 1 auto; min-width: 0; }
-.is-success .runtime-startup-label { color: var(--el-color-success); }
-.is-success .runtime-startup-label::before { content: '✓'; margin-right: 5px; }
-.is-error .runtime-startup-label, .runtime-startup-error { color: var(--el-color-danger); }
-.runtime-startup-error { margin: 4px 0 0; overflow-wrap: anywhere; }
-@media (max-width: 600px) {
-  .runtime-startup-progress.is-running, .runtime-startup-progress.is-error { flex-basis: 100%; max-width: none; margin-left: 0; }
+.runtime-feedback { display: inline-flex; align-items: center; gap: 6px; color: var(--accent); }
+.runtime-feedback .el-icon { flex: none; font-size: 20px; }
+.runtime-feedback.is-success { color: var(--el-color-success); }
+.runtime-feedback.is-error { color: var(--el-color-danger); font-size: 12px; overflow-wrap: anywhere; }
+.runtime-feedback .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (prefers-reduced-motion: no-preference) {
+  .runtime-feedback.is-running .el-icon { animation: runtime-spin 1s linear infinite; }
+  .runtime-feedback.is-success .el-icon { animation: runtime-ready 260ms ease-out; }
+  .runtime-feedback-leave-active { transition: opacity 200ms ease-out; }
+  .runtime-feedback-leave-to { opacity: 0; }
 }
+@keyframes runtime-spin { to { transform: rotate(1turn); } }
+@keyframes runtime-ready { from { opacity: 0; transform: scale(.7); } 65% { transform: scale(1.12); } to { opacity: 1; transform: scale(1); } }
 </style>

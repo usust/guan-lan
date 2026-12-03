@@ -123,6 +123,7 @@ function closeDrawer() {
 onMounted(async () => {
   void loadList()
   await Promise.all([
+    loadDifficulties().catch(e => ElMessage.warning(`无法加载难度配置：${errorMessage(e)}`)),
     api.questionTypes().then(result => { types.value = result.items })
       .catch(e => ElMessage.warning(`无法加载题型目录：${errorMessage(e)}`)),
     api.knowledgePoints().then(result => { points.value = result.items })

@@ -67,18 +67,23 @@ func TestCreateDirectPorts(t *testing.T) {
 					if err := json.Unmarshal(config["HostConfig"], &host); err != nil {
 						t.Error(err)
 					}
-					// Legacy manifest CPU/memory values must not impose runtime quotas.
-					var resources map[string]json.RawMessage
-					if err := json.Unmarshal(config["HostConfig"], &resources); err != nil {
+					var hostConfig map[string]json.RawMessage
+					if err := json.Unmarshal(config["HostConfig"], &hostConfig); err != nil {
 						t.Fatal(err)
 					}
+					for _, key := range []string{"CapAdd", "CapDrop", "SecurityOpt", "Privileged"} {
+						if _, ok := hostConfig[key]; ok {
+							t.Errorf("container creation overrides Docker's default %s", key)
+						}
+					}
+					// Legacy manifest CPU/memory values must not impose runtime quotas.
 					expectedResources := map[string]string{"Memory": "0", "MemorySwap": "-1", "NanoCpus": "0", "PidsLimit": "-1"}
 					if limited {
 						expectedResources = map[string]string{"Memory": "67108864", "MemorySwap": "-1", "NanoCpus": "500000000", "PidsLimit": "256"}
 					}
 					for key, expected := range expectedResources {
-						if string(resources[key]) != expected {
-							t.Errorf("unexpected %s: %s", key, resources[key])
+						if string(hostConfig[key]) != expected {
+							t.Errorf("unexpected %s: %s", key, hostConfig[key])
 						}
 					}
 					fmt.Fprint(w, `{"Id":"service"}`)
@@ -101,7 +106,7 @@ func TestCreateDirectPorts(t *testing.T) {
 					http.Error(w, "unexpected request", 500)
 				}
 			})
-			manifest := environment.Manifest{Services: []environment.Service{{ResourceLimitsEnabled: limited, PidsLimit: 256, Key: "web", Image: "app", MemoryMB: 64, CPU: 0.5, Ports: []environment.Port{{Port: 53, Protocol: "udp", Public: true}, {Port: 80, Protocol: "tcp"}}}}}
+			manifest := environment.Manifest{Services: []environment.Service{{ResourceLimitsEnabled: limited, PidsLimit: 256, Key: "web", Image: "app", MemoryMB: 64, CPU: 0.5, Ports: []environment.Port{{Port: 53, Protocol: "udp", Public: true}, {Port: 22, Protocol: "tcp"}}}}}
 			result, err := m.create(context.Background(), "instance", manifest, map[string]string{"app": "sha256:test"})
 			if err != nil {
 				t.Fatal(err)

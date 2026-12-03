@@ -24,18 +24,9 @@ func Import(ctx context.Context, db *sql.DB, kind string, r io.Reader) error {
 	if !Known(kind) {
 		return invalid("未知数据类别")
 	}
-	var doc document
-	dec := yaml.NewDecoder(r)
-	dec.KnownFields(true)
-	if err := dec.Decode(&doc); err != nil {
-		return invalid("无法读取 YAML：%v", err)
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return invalid("每个文件应只包含一份 YAML 文档")
-	}
-	sections := catalogs[kind]
-	if doc.Schema != 1 || doc.Kind != kind || len(doc.Data) != len(sections) {
-		return invalid("文件类别、格式版本或数据分区不匹配")
+	doc, err := decode(kind, r)
+	if err != nil {
+		return err
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -45,40 +36,68 @@ func Import(ctx context.Context, db *sql.DB, kind string, r io.Reader) error {
 	if _, err = tx.ExecContext(ctx, "PRAGMA defer_foreign_keys=ON"); err != nil {
 		return err
 	}
-	// Keep existing taxonomy names referenced by live instances. Difficulty labels are a fixed scale;
-	// replace them together to allow name swaps. Resources and archives are full catalog snapshots.
-	if kind == "question-attributes" {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM difficulties; DELETE FROM legacy_difficulties; DELETE FROM manifest_difficulty_numbers"); err != nil {
-			return err
-		}
-	} else {
-		for i := len(sections) - 1; i >= 0; i-- {
-			if _, err = tx.ExecContext(ctx, "DELETE FROM "+sections[i].table); err != nil {
-				return err
-			}
-		}
-	}
-	for _, s := range sections {
-		rows, ok := doc.Data[s.table]
-		if !ok || rows == nil {
-			return invalid("缺少列表 %s", s.table)
-		}
-		if err = insertRows(ctx, tx, s, rows); err != nil {
-			return err
-		}
+	if err = replace(ctx, tx, doc); err != nil {
+		return err
 	}
 	if err = validateCatalog(ctx, tx, kind); err != nil {
 		return err
 	}
+	if kind == "question-attributes" {
+		if err = validateCatalog(ctx, tx, "question-resources"); err != nil {
+			return err
+		}
+	}
+	if err = checkReferences(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func decode(kind string, r io.Reader) (document, error) {
+	var doc document
+	dec := yaml.NewDecoder(r)
+	dec.KnownFields(true)
+	if err := dec.Decode(&doc); err != nil {
+		return doc, invalid("无法读取 YAML：%v", err)
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return doc, invalid("每个文件应只包含一份 YAML 文档")
+	}
+	if doc.Schema != 1 || doc.Kind != kind || len(doc.Data) != len(catalogs[kind]) {
+		return doc, invalid("文件类别、格式版本或数据分区不匹配")
+	}
+	return doc, nil
+}
+
+func replace(ctx context.Context, tx *sql.Tx, doc document) error {
+	sections := catalogs[doc.Kind]
+	for i := len(sections) - 1; i >= 0; i-- {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+sections[i].table); err != nil {
+			return err
+		}
+	}
+	for _, s := range sections {
+		rows := doc.Data[s.table]
+		if rows == nil {
+			return invalid("缺少列表 %s", s.table)
+		}
+		if err := insertRows(ctx, tx, s, rows); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkReferences(ctx context.Context, tx *sql.Tx) error {
 	var broken string
-	err = tx.QueryRowContext(ctx, `SELECT "table" FROM pragma_foreign_key_check LIMIT 1`).Scan(&broken)
+	err := tx.QueryRowContext(ctx, `SELECT "table" FROM pragma_foreign_key_check LIMIT 1`).Scan(&broken)
 	if err == nil {
 		return invalid("%s 中有无法匹配的引用，请检查资源版本和导入顺序", broken)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 func insertRows(ctx context.Context, tx *sql.Tx, s section, rows []map[string]any) error {
 	cols := columns(s)
@@ -96,16 +115,11 @@ func insertRows(ctx context.Context, tx *sql.Tx, s section, rows []map[string]an
 		}
 	}
 	q := "INSERT INTO " + s.table + "(" + strings.Join(cols, ",") + ") VALUES(" + strings.Join(placeholders, ",") + ")"
-	taxonomy := s.table == "question_types" || s.table == "knowledge_points"
-	if taxonomy {
-		q += " ON CONFLICT(name) DO UPDATE SET parent_name=excluded.parent_name,position=excluded.position"
-	}
 	stmt, err := tx.PrepareContext(ctx, q)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
-	seen := map[string]bool{}
 	for i, row := range rows {
 		if len(row) != len(cols) {
 			return invalid("%s 第 %d 项字段不完整或有多余字段", s.table, i+1)
@@ -126,13 +140,6 @@ func insertRows(ctx context.Context, tx *sql.Tx, s section, rows []map[string]an
 			}
 			args[j] = arg
 		}
-		if taxonomy {
-			k := strings.ToLower(fmt.Sprint(args[0]))
-			if seen[k] {
-				return invalid("%s 第 %d 项标识重复", s.table, i+1)
-			}
-			seen[k] = true
-		}
 		_, err := stmt.ExecContext(ctx, args...)
 		if err != nil {
 			return invalid("%s 第 %d 项存在重复标识、无效值或引用冲突", s.table, i+1)
@@ -150,7 +157,11 @@ func fieldValue(s section, col string, v any) (any, error) {
 		if ok && snapshot != nil {
 			data, err := json.Marshal(snapshot)
 			if err == nil {
-				var x competition.QuestionResourceContent
+				var x struct {
+					competition.QuestionResourceContent
+					// Older snapshots stored this summary alongside the subtask knowledge points.
+					Knowledge []string `json:"knowledge_points"`
+				}
 				dec := json.NewDecoder(bytes.NewReader(data))
 				dec.DisallowUnknownFields()
 				if dec.Decode(&x) == nil {
@@ -188,7 +199,20 @@ func validateCatalog(ctx context.Context, tx *sql.Tx, kind string) error {
 				return invalid("%s 包含循环或缺少上级", table)
 			}
 		}
-		query, message = `SELECT EXISTS(SELECT code,position FROM default_difficulty_levels EXCEPT SELECT code,position FROM difficulties) OR (SELECT count(*) FROM difficulties)<>9 OR EXISTS(SELECT 1 FROM difficulties WHERE length(trim(name)) NOT BETWEEN 1 AND 16 OR name<>trim(name) OR instr(name,char(10))+instr(name,char(9))+instr(name,char(13))>0)`, "难度须包含固定顺序的九个等级和有效名称"
+		var missing bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+			EXISTS(SELECT category COLLATE NOCASE FROM challenges WHERE category<>'' EXCEPT SELECT name FROM question_types) OR
+			EXISTS(SELECT j.value COLLATE NOCASE FROM challenges c,json_each(c.tags_json) j EXCEPT SELECT name FROM knowledge_points) OR
+			EXISTS(SELECT difficulty FROM challenges WHERE difficulty<>'' EXCEPT SELECT code FROM difficulty_catalog) OR
+			EXISTS(SELECT difficulty FROM subtasks WHERE difficulty<>'' EXCEPT SELECT code FROM difficulty_catalog)`).Scan(&missing); err != nil {
+			return err
+		}
+		if missing {
+			return invalid("配置缺少已有题目使用的题型、知识点或难度")
+		}
+		query, message = `SELECT EXISTS(SELECT code,position FROM difficulties EXCEPT SELECT code,position FROM default_difficulty_levels)
+			OR (SELECT count(*) FROM difficulties) NOT IN (0,9)
+			OR EXISTS(SELECT 1 FROM difficulties WHERE length(trim(name)) NOT BETWEEN 1 AND 16 OR name<>trim(name) OR instr(name,char(10))+instr(name,char(9))+instr(name,char(13))>0)`, "难度配置可留空，配置时须包含固定顺序的九个等级和有效名称"
 	case "question-resources":
 		query, message = `SELECT EXISTS(SELECT 1 FROM question_resources r JOIN question_resource_versions v ON v.resource_id=r.id WHERE r.id='' OR r.number<=0 OR v.version>r.version)`, "赛题资源编号或版本无效"
 		rows, err := tx.QueryContext(ctx, `SELECT snapshot_json FROM current_question_resources`)

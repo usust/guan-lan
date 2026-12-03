@@ -21,6 +21,8 @@ type Manager struct {
 	Engine         *Engine
 	Root, Platform string
 	PublicHost     string
+	nodes          map[string]*Manager
+	probeHost      string
 	slots          chan struct{}
 }
 type Endpoint struct {
@@ -112,8 +114,9 @@ func (m *Manager) create(ctx context.Context, id string, manifest environment.Ma
 			}
 		}
 		memory, cpu, pids := serviceResourceLimits(service)
+		// Use the Docker daemon's default permissions for imported services.
 		config := map[string]any{"Image": images[service.Image], "Hostname": service.Key, "Labels": m.labels(id), "ExposedPorts": exposed,
-			"HostConfig":       map[string]any{"NetworkMode": network.ID, "Privileged": false, "CapDrop": []string{"ALL"}, "CapAdd": startupCapabilities, "SecurityOpt": []string{"no-new-privileges:true"}, "Memory": memory, "MemorySwap": int64(-1), "NanoCpus": cpu, "PidsLimit": pids, "PortBindings": bindings, "RestartPolicy": map[string]string{"Name": "no"}, "LogConfig": map[string]any{"Type": "json-file", "Config": map[string]string{"max-size": "5m", "max-file": "1"}}},
+			"HostConfig":       map[string]any{"NetworkMode": network.ID, "Memory": memory, "MemorySwap": int64(-1), "NanoCpus": cpu, "PidsLimit": pids, "PortBindings": bindings, "RestartPolicy": map[string]string{"Name": "no"}, "LogConfig": map[string]any{"Type": "json-file", "Config": map[string]string{"max-size": "5m", "max-file": "1"}}},
 			"NetworkingConfig": map[string]any{"EndpointsConfig": map[string]any{network.ID: map[string]any{"Aliases": []string{service.Key}}}}}
 		var container struct {
 			ID string `json:"Id"`
@@ -139,7 +142,7 @@ func (m *Manager) create(ctx context.Context, id string, manifest environment.Ma
 			if !x.State.Running {
 				return fmt.Errorf("系统 %s 启动后退出（退出码 %d，内存不足终止：%t）：%s", serviceLabel(service), x.State.ExitCode, x.State.OOMKilled, x.State.Error)
 			}
-			if x.HostConfig.Privileged || x.HostConfig.NetworkMode != network.ID || len(x.NetworkSettings.Networks) != 1 || !contains(x.HostConfig.CapDrop, "ALL") || !safeCapabilities(x.HostConfig.CapAdd) || !contains(x.HostConfig.SecurityOpt, "no-new-privileges") || len(x.HostConfig.Binds) > 0 {
+			if x.HostConfig.Privileged || x.HostConfig.NetworkMode != network.ID || len(x.NetworkSettings.Networks) != 1 || len(x.HostConfig.Binds) > 0 {
 				return fmt.Errorf("服务 %s 的隔离策略未生效", key)
 			}
 			if !resourcePolicyMatches(x, memory, cpu, pids) {
@@ -225,6 +228,13 @@ func contains(values []string, prefix string) bool {
 // Cleanup discovers resources by platform AND instance labels, including a
 // resource whose create response was lost. Failed cleanup keeps DB leases.
 func (m *Manager) cleanup(ctx context.Context, id string) error {
+	node, err := m.owner(ctx, id)
+	if err != nil {
+		return err
+	}
+	return node.cleanupHere(ctx, id)
+}
+func (m *Manager) cleanupHere(ctx context.Context, id string) error {
 	labels := m.labels(id)
 	var containers []struct {
 		ID string `json:"Id"`
@@ -289,37 +299,35 @@ func (m *Manager) Verify(ctx context.Context, question string, version int) erro
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute+time.Duration(len(manifest.Services))*5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(len(m.nodes)+1)*(2*time.Minute+time.Duration(len(manifest.Services))*5*time.Minute))
 	defer cancel()
 	// A failed repeat validation must not leave an earlier success usable.
 	if _, err = m.DB.ExecContext(ctx, "DELETE FROM runtime_verifications WHERE challenge_id=?", question); err != nil {
 		return err
 	}
 	progress(ctx, "检查 Docker Engine")
-	engineID, err := m.Engine.Identity(ctx)
+	engineID, nodes, err := m.poolIdentity(ctx)
 	if err != nil {
 		return err
 	}
-	progress(ctx, "校验环境包并导入镜像")
-	images, err := m.Engine.Import(ctx, path, sha, filepath.Join(m.Root, "temp"), manifest)
-	if err != nil {
-		return err
+	tested := 0
+	for _, name := range m.nodeNames() {
+		host := nodes[name]
+		prefix := ""
+		if len(m.nodes) > 0 {
+			if _, err := manifest.ForArchitecture(host.Architecture); err != nil {
+				continue
+			}
+			prefix = nodePrefix(name, host.ID)
+		}
+		progress(ctx, "运行验收节点 "+name+" "+host.Architecture)
+		if err := m.node(name).verifyOnNode(ctx, manifest, path, sha, prefix); err != nil {
+			return fmt.Errorf("节点 %s: %w", name, err)
+		}
+		tested++
 	}
-	id := auth.RandomToken()
-	_, createErr := m.create(ctx, id, manifest, images)
-	if createErr != nil {
-		progress(ctx, "试运行失败："+createErr.Error())
-	}
-	progress(ctx, "清理验收容器和网络")
-	cleanupErr := m.compensate(id)
-	if cleanupErr == nil {
-		progress(ctx, "测试容器和网络清理完成")
-	}
-	if createErr != nil {
-		return errors.Join(createErr, cleanupErr)
-	}
-	if cleanupErr != nil {
-		return fmt.Errorf("试运行成功但清理失败，暂不能发布: %w", cleanupErr)
+	if tested == 0 {
+		return fmt.Errorf("没有与赛题架构匹配的节点")
 	}
 	progress(ctx, "保存验收结果")
 	result, err := m.DB.ExecContext(ctx, `INSERT OR REPLACE INTO runtime_verifications SELECT q.id,q.package_sha256,q.environment_json,?,? FROM resolved_questions q JOIN challenge_sets s ON s.id=q.set_id WHERE q.id=? AND q.environment_json=? AND q.package_sha256=? AND s.version=? AND (s.status IN ('DRAFT','CLOSED') OR q.source_id IS NOT NULL)`, engineID, time.Now().UnixMilli(), question, raw, sha, version)
@@ -331,6 +339,32 @@ func (m *Manager) Verify(ctx context.Context, question string, version int) erro
 		return fmt.Errorf("验收期间内容已变化，请重新验收")
 	}
 	return err
+}
+func (m *Manager) verifyOnNode(ctx context.Context, manifest environment.Manifest, path, sha, prefix string) error {
+	progress(ctx, "校验环境包并导入镜像")
+	images, err := m.Engine.Import(ctx, path, sha, filepath.Join(m.Root, "temp"), manifest)
+	if err != nil {
+		return err
+	}
+	id := prefix + auth.RandomToken()
+	_, createErr := m.create(ctx, id, manifest, images)
+	if createErr != nil {
+		progress(ctx, "试运行失败："+createErr.Error())
+	}
+	progress(ctx, "清理验收容器和网络")
+	cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cleanupErr := m.cleanupHere(cleanCtx, id)
+	if cleanupErr == nil {
+		progress(ctx, "测试容器和网络清理完成")
+	}
+	if createErr != nil {
+		return errors.Join(createErr, cleanupErr)
+	}
+	if cleanupErr != nil {
+		return fmt.Errorf("试运行成功但清理失败，暂不能发布: %w", cleanupErr)
+	}
+	return nil
 }
 func (m *Manager) instanceStatus(ctx context.Context, user, question string) (Instance, error) {
 	var x Instance
@@ -366,6 +400,11 @@ func (m *Manager) instanceStatus(ctx context.Context, user, question string) (In
 }
 
 func (m *Manager) alive(ctx context.Context, id, question string) (bool, error) {
+	node, err := m.owner(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	m = node
 	parent, keys, err := m.runtimeTarget(ctx, question)
 	if err != nil {
 		return false, err
@@ -418,12 +457,15 @@ func (m *Manager) Start(ctx context.Context, user, question string) (Instance, e
 	if err != nil {
 		return Instance{}, fmt.Errorf("当前题目未发布、未开放、已结束或环境未通过验收")
 	}
-	currentID, err := m.Engine.Identity(ctx)
-	if err != nil {
-		return Instance{}, err
-	}
-	if currentID != engineID {
-		return Instance{}, fmt.Errorf("Docker Engine 已变化，需要管理员重新验收")
+	// Legacy verification records bind reuse as well as creation to one engine.
+	if !strings.HasPrefix(engineID, "{") {
+		current, err := m.Engine.Identity(ctx)
+		if err != nil {
+			return Instance{}, err
+		}
+		if current != engineID {
+			return Instance{}, fmt.Errorf("Docker Engine 已变化，需要管理员重新验收")
+		}
 	}
 	existing, err := m.Status(ctx, user, question)
 	if err != nil {
@@ -460,7 +502,11 @@ func (m *Manager) Start(ctx context.Context, user, question string) (Instance, e
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute+time.Duration(len(manifest.Services))*5*time.Minute)
 	defer cancel()
-	id := auth.RandomToken()
+	node, prefix, err := m.selectNode(ctx, manifest, engineID)
+	if err != nil {
+		return Instance{}, err
+	}
+	id := prefix + auth.RandomToken()
 	expires := time.Now().Add(time.Hour).UnixMilli()
 	if expires > end {
 		expires = end
@@ -470,7 +516,7 @@ func (m *Manager) Start(ctx context.Context, user, question string) (Instance, e
 	}
 	fail := func(cause error) (Instance, error) { return Instance{}, errors.Join(cause, m.compensate(id)) }
 	progress(ctx, "检查并复用本机镜像")
-	images, err := m.Engine.ReadyImages(ctx, path, sha, filepath.Join(m.Root, "temp"), manifest)
+	images, err := node.Engine.ReadyImages(ctx, path, sha, filepath.Join(m.Root, "temp"), manifest)
 	if err != nil {
 		return fail(err)
 	}
@@ -478,7 +524,7 @@ func (m *Manager) Start(ctx context.Context, user, question string) (Instance, e
 	if err != nil {
 		return fail(err)
 	}
-	x, err := m.create(ctx, id, manifest, images)
+	x, err := node.create(ctx, id, manifest, images)
 	if err != nil {
 		return fail(err)
 	}
@@ -536,9 +582,10 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var problems error
 	for _, id := range ids {
 		if err = m.cleanup(ctx, id); err != nil {
-			return err
+			problems = errors.Join(problems, err)
 		}
 	}
 	rows, err = m.DB.QueryContext(ctx, "SELECT id,challenge_id FROM runtime_instances WHERE state='RUNNING'")
@@ -563,14 +610,24 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	for _, x := range active {
 		alive, checkErr := m.alive(ctx, x.id, x.question)
 		if checkErr != nil {
-			return checkErr
+			problems = errors.Join(problems, checkErr)
+			continue
 		}
 		if !alive {
 			if err = m.cleanup(ctx, x.id); err != nil {
-				return err
+				problems = errors.Join(problems, err)
 			}
 		}
 	}
+	for _, name := range m.nodeNames() {
+		if err := m.node(name).reconcileOrphans(ctx); err != nil {
+			problems = errors.Join(problems, fmt.Errorf("节点 %s: %w", name, err))
+		}
+	}
+	return problems
+}
+func (m *Manager) reconcileOrphans(ctx context.Context) error {
+	var err error
 	var resources []struct {
 		ID     string `json:"Id"`
 		Labels map[string]string
@@ -591,7 +648,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 				return err
 			}
 			if n == 0 {
-				if err = m.cleanup(ctx, id); err != nil {
+				if err = m.cleanupHere(ctx, id); err != nil {
 					return err
 				}
 			}

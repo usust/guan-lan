@@ -1,28 +1,24 @@
 package api
 
 import (
-	"context"
 	"errors"
 	"log"
-	"path/filepath"
 
 	"github.com/gin-gonic/gin"
 	"guanlan/internal/catalogfiles"
 )
 
-func (s *Server) syncCatalogs(ctx context.Context) error {
-	s.catalogMu.Lock()
-	defer s.catalogMu.Unlock()
-	dir := filepath.Join(s.root.Path, "config")
-	if !s.catalogReady {
-		if err := catalogfiles.Initialize(ctx, s.auth.DB, dir); err != nil {
-			return err
+func (s *Server) loadCatalogs(c *gin.Context) {
+	if err := s.catalogs.Refresh(c.Request.Context()); err != nil {
+		log.Printf("read catalog files: %v", err)
+		message := "无法读取赛题资源管理配置，请检查服务器配置目录中的 YAML 文件"
+		if _, authenticated := c.Get("user"); authenticated && errors.Is(err, catalogfiles.ErrInvalid) {
+			message = err.Error()
 		}
-		s.catalogReady = true
-		return nil
+		fail(c, 503, "CATALOG_CONFIG_ERROR", message)
 	}
-	return catalogfiles.Sync(ctx, s.auth.DB, dir)
 }
+
 func (s *Server) catalogFile(c *gin.Context) {
 	kind := c.Param("kind")
 	if !catalogfiles.Known(kind) {
@@ -39,7 +35,7 @@ func (s *Server) catalogFile(c *gin.Context) {
 			return
 		}
 	}
-	if err := s.syncCatalogs(c.Request.Context()); err != nil {
+	if err := s.catalogs.Flush(c.Request.Context()); err != nil {
 		log.Printf("sync catalog files: %v", err)
 		if c.Request.Method == "POST" {
 			fail(c, 500, "CATALOG_SYNC_PENDING", "数据已导入，服务器 YAML 文件等待重新同步")
